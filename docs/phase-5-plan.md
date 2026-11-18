@@ -84,6 +84,32 @@ Status: IN PROGRESS on branch phase-5-ui-hud.
   intermittently hit VK_ERROR_DEVICE_LOST (-4) / partial frames (a
   driver transient, not a code defect — re-run after ~20s). All 7
   suites green (5716 checks).
+- BUGFIX (pre-WS7, 2026-11-18): user capture showed a "lensing" door
+  (barrel/lens shape), blue walls warping while passing through the
+  near doorway, and a distant door whose apparent size grew when going
+  forward and squished when backing up. Diagnosis chain: CPU DDA
+  geometry verified correct at 9 door ticks (uniform t across the door
+  width at every open state; the single-sliding-panel model matches the
+  original id source exactly); GPU wall/door pixels match the CPU
+  reference at every tick (Python re-render of the CPU S=1 dumps vs
+  S=4 window shots ~100% on wall/door regions; residual diffs = sprites
+  + ceiling fog quantization, not geometry). Root cause: the window
+  blit defaulted to LINEAR (renderer blit_filter_, config
+  scale_filter=0). The user played at res_scale=1 in an 850x588 window
+  (measured from the capture): the 320x200 frame is upscaled 2.656x —
+  a non-integer scale — so every 1-px pixel-art edge is bilinearly
+  interpolated (3-px blended door edges measured in the capture) and
+  the sub-pixel resampling phase shifts as the camera moves, which
+  reads as edge breathing on doors/walls and as size jitter on small
+  distant features. The original displayed 320x200 at 1:1 — never
+  interpolated. Fix: NEAREST is the default filter (renderer.hpp
+  blit_filter_, config.hpp VideoSettings, config_from_json fallback);
+  linear/integer remain selectable (Options menu + --blit-filter).
+  Evidence: window-shot pair at the user's window (850x588, S=1,
+  doorway pose): nearest = hard 1-px edge step, linear = 3-px gradient
+  (measured); side-by-side + blue-wall zoom in scratch/verify. All 7
+  suites green (5716 checks; config + scene tests updated for the new
+  default).
 - NEXT: WS7 — HUD: face/counters/keys/level name/message line drawn
   on-frame (scaled by res_scale); sim event queue feeding messages.
 Decisions confirmed by user 2026-11-14: 1, 4, 5 as
@@ -112,9 +138,10 @@ windowing.
    look is preserved at every scale. The texture atlas is already
    resolution-agnostic (mipmapped RGBA) — this is the enabler for future
    hi-res texture packs (packs themselves are P6). Window: freely
-   resizable, 8:5 letterbox, selectable blit filter (linear default /
-   nearest / integer), F11 cycles windowed + borderless + fullscreen,
-   HiDPI-aware (logical pixels).
+   resizable, 8:5 letterbox, selectable blit filter (nearest default —
+   1:1 pixel-art scaling like the original; linear / integer optional;
+   see the 2026-11-18 BUGFIX for why linear was demoted), F11 cycles
+   windowed + borderless + fullscreen, HiDPI-aware (logical pixels).
 3. Controller + rebinds: SDL3 Gamepad API with the built-in standard
    mapping — Steam Deck works out of the box (its controller is in SDL's
    gamepad database; Steam Input routes through it); rumble on
@@ -268,7 +295,7 @@ preserved on round-trip if trivially possible, else dropped (document).
 Schema draft (v1):
   {
     "version": 1,
-    "video":    { "res_scale": 1, "scale_filter": "linear",
+    "video":    { "res_scale": 1, "scale_filter": "nearest",
                   "fullscreen_mode": "windowed", "show_fps": false },
     "audio":    { "master": 80, "music": 80, "sfx": 80,
                   "music_on": true, "device_id": "default" },
@@ -285,7 +312,9 @@ Schema draft (v1):
 - res_scale: 1|2|3|4 (internal resolution multiplier; default 1 =
   authentic 320x200). Changing applies at the next frame (offscreen
   rebuild).
-- scale_filter: linear | nearest | integer (window blit).
+- scale_filter: nearest (default) | linear | integer (window blit;
+  nearest keeps 1-px pixel-art edges crisp at any window size — the
+  original's effective behavior).
 - fullscreen_mode: windowed | borderless | exclusive
 - difficulty: easy | normal | hard (original semantics: difficulty scales
   enemy damage; pin exact multipliers from public docs)
@@ -396,8 +425,9 @@ Rebind UI (Controls section of options, full-res modern):
      320, split into two passes (shaders/walls1.comp + walls2.comp;
      walls.comp deleted) to keep shared memory bounded at 4x. Blit stage:
      8:5 letterbox (black bars via vkCmdClearAttachments + blit), centered,
-     filter selectable (linear default / nearest / integer = nearest at
-     integer window scale only). Resize recreates the swapchain + staging.
+     filter selectable (nearest default since the 2026-11-18 bugfix;
+     linear / integer = integer window scale only). Resize recreates
+     the swapchain + staging.
    - window.cpp/hpp: FullscreenMode {Windowed, Borderless, Exclusive};
      F11 = cycle_fullscreen(). VERIFIED SDL3 semantics on this platform
      (probe: scratch w3d_ref/probe_fs.cpp): SDL_SetWindowFullscreenMode
