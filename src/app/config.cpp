@@ -525,7 +525,8 @@ bool config_from_json(const JsonValue& root, Config& c) {
                 as_int_clamped(v->find("res_scale"), 1, kResScaleMin,
                                kResScaleMax);
             c.video.scale_filter =
-                as_enum(v->find("scale_filter"), 0,
+                as_enum(v->find("scale_filter"),
+                        VideoSettings{}.scale_filter,
                         [](const std::string& s) {
                             return cfgname::scale_filter(s);
                         });

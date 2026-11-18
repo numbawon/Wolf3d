@@ -56,7 +56,9 @@ int fullscreen_mode(const std::string& s);
 
 struct VideoSettings {
     int res_scale = 1;          // 1..kResScaleMax
-    int scale_filter = 0;       // cfgname::scale_filter indexes
+    int scale_filter = 1;       // cfgname::scale_filter indexes (nearest
+                                // default: 1:1 pixel-art scaling like the
+                                // original; see renderer.hpp)
     int fullscreen_mode = 0;    // cfgname::fullscreen_mode indexes
     bool show_fps = true;       // per-second console fps line (WS4: live)
 };

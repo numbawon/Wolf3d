@@ -158,7 +158,7 @@ void test_tolerant_mapping() {
     c = Config{};
     CHECK(config_from_json(v, c));
     CHECK(c.video.res_scale == 2);
-    CHECK(c.video.scale_filter == 0);  // untouched default
+    CHECK(c.video.scale_filter == 1);  // untouched default (nearest)
     CHECK(c.audio.sfx_volume == 40);
     // A file rewritten from a document that carries unknown keys drops
     // them (the round-trip guarantee).
@@ -206,7 +206,7 @@ void test_tolerant_mapping() {
           config_from_json(v, c) && c.video.fullscreen_mode == 2);
     c = Config{};
     CHECK(parse_ok("{\"video\": {\"scale_filter\": \"bilinear\"}}", v) &&
-          config_from_json(v, c) && c.video.scale_filter == 0);
+          config_from_json(v, c) && c.video.scale_filter == 1);  // default
     c = Config{};
     CHECK(parse_ok("{\"video\": {\"fullscreen_mode\": 5}}", v) &&
           config_from_json(v, c) && c.video.fullscreen_mode == 2);  // clamp
@@ -317,7 +317,7 @@ void test_file_io() {
         LoadResult r = load_config(p);
         CHECK(r.file_valid);
         CHECK(r.cfg.video.res_scale == 3);
-        CHECK(r.cfg.video.scale_filter == 0);
+        CHECK(r.cfg.video.scale_filter == 1);  // default (nearest)
         CHECK(r.cfg.audio.master_volume == 100);
         std::filesystem::remove(p, ec);
     }

@@ -115,7 +115,13 @@ private:
 
     // Internal render scale (WS3) + the window blit filter.
     uint32_t scale_ = 1;
-    BlitFilter blit_filter_ = BlitFilter::Linear;
+    // Nearest is the default: the internal frame is pixel art and the
+    // original displayed 320x200 1:1. Linear at a non-integer window
+    // scale interpolates every 1-px edge and its sub-pixel phase shifts
+    // as the camera moves, which reads as lensing/warping on doors and
+    // walls (2026-11-17 field report). Linear remains available as an
+    // option; integer snaps the letterbox to whole-frame steps.
+    BlitFilter blit_filter_ = BlitFilter::Nearest;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;

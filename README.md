@@ -176,8 +176,8 @@ is 320×200 scaled 1x–4x (an option, Phase 5) into a (320·S)×(200·S) target
 walls are two compute passes (S workgroups of 320, split to bound shared
 memory at 4x), sprites a sorted-batch billboard pass, all sampling 16-color
 tiles expanded to RGBA with the shipped palette. The internal frame is
-letterboxed (8:5) onto the swapchain with linear, nearest, or integer
-filtering. Distance fog is per-pixel and CPU-table-driven.
+letterboxed (8:5) onto the swapchain with nearest (default — 1:1
+pixel-art scaling, as the original), linear, or integer filtering. Distance fog is per-pixel and CPU-table-driven.
 
 **Audio** — the YM3812 (OPL2) chip is emulated in code and driven by the
 game's IMF data (music + FM sound effects); digitized SFX and the music are

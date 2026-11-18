@@ -276,15 +276,15 @@ void test_options_flow() {
     keydown(s, "right");
     CHECK(s.cfg().video.res_scale == 1);  // wraps
 
-    // Filter: linear -> nearest -> integer -> linear (wraps).
+    // Filter: nearest (default) -> integer -> linear -> nearest (wraps).
     keydown(s, "down");
     CHECK(s.opt_sel() == 1);
-    keydown(s, "right");
-    CHECK(s.cfg().video.scale_filter == 1);
     keydown(s, "right");
     CHECK(s.cfg().video.scale_filter == 2);
     keydown(s, "right");
     CHECK(s.cfg().video.scale_filter == 0);
+    keydown(s, "right");
+    CHECK(s.cfg().video.scale_filter == 1);
 
     // Display mode + show fps.
     keydown(s, "down");
@@ -414,10 +414,10 @@ void test_options_mouse() {
     mouse_click(s, lay.tabs[0].x + 5, lay.tabs[0].y + 5);
     mouse_click(s, lay.rows[1].x + 5, lay.rows[1].y + 5);
     CHECK(s.opt_sel() == 1);
-    CHECK(s.cfg().video.scale_filter == 0);  // untouched by the select
+    CHECK(s.cfg().video.scale_filter == 1);  // default (nearest), untouched
     CHECK(s.take_config_dirty() == false);
     mouse_click(s, lay.rows[1].x + 5, lay.rows[1].y + 5);
-    CHECK(s.cfg().video.scale_filter == 1);
+    CHECK(s.cfg().video.scale_filter == 2);
     CHECK(s.take_config_dirty() == true);
 
     // Row hover is reported.
