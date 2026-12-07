@@ -110,6 +110,116 @@ Status: IN PROGRESS on branch phase-5-ui-hud.
   (measured); side-by-side + blue-wall zoom in scratch/verify. All 7
   suites green (5716 checks; config + scene tests updated for the new
   default).
+- BUGFIX (pre-WS7, 2026-12-06): user report — hallways/doorways
+  "shrink": the far end of a long hall and the door at its end look ~30%
+  too small, and the side walls wrap/curve into the frame more than the
+  original 1992 game. Diagnosis: the JS-reference camera our DDA
+  ported is a simplification — a 90-deg FOV pinhole AT the player
+  (per-column ray atan(shift), shift = (2i-W)/W; wall half-height
+  160/(2t)). The original id camera (derived from the 1992 source —
+  WL_MAIN.C CalcProjection, WL_DEF.H, WL_DRAW.C; the JS reference used
+  only as context): a 72-deg FOV pinhole whose focal point sits
+  FOCALLENGTH = 0x5700 = 0.33984375 tiles BEHIND the player (viewx =
+  player - focal*viewcos), image plane at the player; the pixelangle
+  table quantizes atan(j*VIEWGLOBAL/viewwidth/facedist) to FINEANGLES
+  (10/deg) and the edge pixels land on exactly 36.0 deg; vertical scale
+  is the heightnumerator chain (65536*218>>6 = 223232): wall px =
+  (223232 // (nx>>8)) >> 2 with nx the perpendicular distance from the
+  FOCAL point; things (sprites): nx -= 0x2000 ("object size"), not
+  drawn below MINDIST = 0x5800, x offset = ny*218/nx ('fixed' scale
+  218). Consequence: a feature at perpendicular distance D scales as
+  ~109.375/(D+0.3398) in the original vs 80/D in the reference — ratio
+  1.20 at D=2, 1.25 at D=4, ~1.28 at D=7: far objects up to ~30%
+  larger, and the narrower FOV stops the side walls wrapping — exactly
+  the reported symptom. Fix (frame.cpp/hpp): per-column ray tangent
+  from the original pixelangle geometry (ray_tangent_base; faithful to
+  CalcProjection's mixed arithmetic — (long)i*VIEWGLOBAL/viewwidth is
+  INTEGER division, only the final /facedist is floating point; the
+  all-double variant disagrees by one fine unit (0.1 deg) at columns
+  122/197, verified by a 320-column table diff; S>1 = tangent-space
+  supersampling — even columns the exact S=1 value, odd columns the
+  tan-midpoint, keeping the exact even-column identity for the scale
+  tests); wall height = the original heightnumerator chain at the FOCAL
+  distance (rec.h = (raw & ~7) >> 3 half, even-px quantized; rec.rawh
+  = raw for the sprite z test); sprite projection = the original thing
+  code (TransformTile/TransformActor: focal distance minus the
+  object-size fudge — 0x4000 active actors / 0x2000 statics — MINDIST
+  cull, C-integer ny*218/nx x offset, centerx = viewwidth/2 - 1 bias
+  after scaling, height (raw & ~7) >> 2 full with the ScaleShape cull
+  raw >> 3 in [1, 239]); sprite z test = the original ScaleShape
+  comparison (sprite rawh > column rawh). The DDA runs from the FOCAL
+  POINT (the original's viewx/viewy) and never tests the focal cell
+  itself (AsmRefresh starts at focaltx + xtilestep, reproduced as an
+  unconditional first step: with our 0.25 collision radius < the 0.3398
+  focal offset the focal point can sit in a wall cell — the original's
+  PLAYERSIZE == MINDIST 0.34375 forbids it — and a ray there simply
+  exits the cell; a wall behind the image plane occludes nothing).
+  rec.t = t - kFocal (player-frame fog coordinate). The weapon stays
+  screen-space (rawh = 0xFFFFFFFF, always passes the z test). Fog row
+  table updated to the new geometry: D(row) = 109.375*S/|row-mid| -
+  kFocal. New tests: test_camera_original pins the constants (72-deg
+  edge, 36 fine units, height chain raw 650 at d=1+0.3398 — the
+  stepbytwo follow-up below corrects its drawn height to 160 px,
+  even-column ray identity); test_camera_dda pins the focal DDA in
+  closed form on the synthetic map (center column dyadic-exact: t = 14.5, rawh 58;
+  edge column tx = frac(focx + 8.5/tan36) ~ 0.8594 — the discriminator,
+  since a player-origin DDA gives 0.1993; guard sprite raw chain + x0
+  bias). Evidence: 29-shot deterministic matrix (E1M1 walk: spawn ->
+  doorway -> long hall -> far door; 8 distances x S=1/S=4 + 4 window
+  sizes): before/after at the same verified pose (bit-identical --pose
+  across scales) — far door ~30% larger, side walls no longer wrap;
+  S=4 = clean 4x of the S=1 geometry (no artifacts); window shot
+  (850x588, nearest blit) undistorted; floor fog smooth with fog on.
+  Adversarial consensus with the Claude CLI (2 rounds, scratch
+  w3d_ref): round 1 found deviations (b) even-pixel quantization,
+  (d) actor 0x4000 fudge / centerx 159 / z test, (f) focal ray origin
+  — all fixed; round 2 re-verified the final implementation. NOTE: the
+  N1X intermittent partial-frame readback on rapid consecutive runs
+  produced one black-banded S=4 shot and a few 0xC0000005 exits in the
+  matrix (re-runs clean — driver transient, matches the 2026-11-17
+  note). All 7 suites green (6387 checks).
+- BUGFIX (pre-WS7, 2026-12-07, fidelity follow-up to #3): four more
+  divergences from the 1992 original, re-derived from the id source
+  (WL_SCALE.C SetupScaling, the Hit*Wall/Hit*Door post semantics,
+  TransformActor): (a) stepbytwo scaler sharing — SetupScaling builds
+  a scaler for i = 1..79 then i = 80, 83, 86, ... and copies each to
+  i+1, i+2, so at idx >= 80 three indices share one table entry
+  (group leaders 80, 83, 86, ...); implemented as scaler_height_index()
+  in the wall_half_height() and sprite-full (2 x shared index) paths —
+  the d = 1+0.3398 case above is raw 650 -> idx 81 -> shared 80 ->
+  160 px drawn (test_camera_original now pins raw 650 + half 80).
+  (b) Wide-post height reuse — the original Hit*Wall/Hit*Door copies
+  the post's first-column height (wallheight[pixx] = wallheight[pixx-1])
+  when a column hits the same face (same side, same intercept cell,
+  same tile) at the same 6-bit texel column ((intercept>>4)&0xfc0,
+  mirrored when the ray crosses against that axis); doors omit the
+  intercept cell. Without it, oblique walls shimmer in height whenever
+  the 6-bit column changes. Implemented as per-column post state in
+  build_columns, applied to both the drawn height and the sprite
+  z-test rawh (pushwall hits and door pass-throughs break the post).
+  (c) Open-door pass-through — the original Hit*Door continues the ray
+  through the door tile when the door is open at the crossing
+  (continuevert/continuehoriz); the JS reference's side-frame branch
+  (texture 100/101) is a reference artifact and is removed — the frame
+  around an open door comes from the door texture and the adjacent map
+  walls (verified visually). (d) DDA pre-step on an exact boundary — a
+  focal point on a cell boundary must not double-advance: the single
+  unconditional pre-step consumes the zero step (the original's
+  xpartial == 0 case); the old code advanced once there and once in
+  the pre-step. The sprite projection is additionally corrected to the
+  POST-tick (live) pose — the original ThreeDRefresh takes one view
+  for the whole frame (the pre-tick sp_* snapshot was a reference
+  artifact and is removed) — and things sort by fudged focal distance
+  (0x4000 active / 0x2000 static, so a static at 5.0 sorts behind an
+  actor at 5.1) with the active flag as tiebreak (the original
+  vislist order), culling only on fudged focal distance < MINDIST (the
+  reference's rx < radius early return is not 1992 and is dropped),
+  with the thing full height on the stepbytwo shared index per (a).
+  Evidence: 8-pose E1M1 walk matrix (the #3 script, S=1) before/after
+  vs the #3-era build (archived in shots/prev_bugfix3): the door gap
+  is see-through, the floating side-frame strips are gone, the guard
+  is intact, no lensing; a fixed-pose re-capture is byte-identical
+  (deterministic). All 7 suites green (6387 checks).
 - NEXT: WS7 — HUD: face/counters/keys/level name/message line drawn
   on-frame (scaled by res_scale); sim event queue feeding messages.
 Decisions confirmed by user 2026-11-14: 1, 4, 5 as
