@@ -634,11 +634,7 @@ int main(int argc, char** argv) {
                 quit = true;
 
             // One simulation tick + one rendered frame. live.take() already
-            // folds in this tick's relative-mouse turn. The pre-tick pose is
-            // snapshotted for the renderer: the reference computes thing
-            // relative coordinates before the player moves (see frame.hpp).
-            const w3d::render::Pose pre_pose{sim.x(), sim.y(), sim.dx(),
-                                             sim.dy()};
+            // folds in this tick's relative-mouse turn.
             const SimInput in = scripted ? script.input_for(frame_idx)
                                          : live.take();
             sim.tick(in);
@@ -651,9 +647,9 @@ int main(int argc, char** argv) {
             // config. Building at a stale scale leaves columns 320..320*S
             // unwritten (default h=0 -> flat ceiling/floor across most of
             // the frame).
-            w3d::render::build_frame(frame, sim, pre_pose, prev_snap,
-                                     prev_snap_count, prev_weapon_cooldown,
-                                     weapon_shift, renderer.res_scale());
+            w3d::render::build_frame(frame, sim, prev_snap, prev_snap_count,
+                                     prev_weapon_cooldown, weapon_shift,
+                                     renderer.res_scale());
             prev_weapon_cooldown = sim.weapon_cooldown();
             prev_snap = frame.actor_snap;
             prev_snap_count = frame.actor_snap_count;
@@ -1007,9 +1003,6 @@ int main(int argc, char** argv) {
                 if (renderer.begin_frame()) {
                     if (in_game) {
                         // The Phase 3 pipeline, driven by the scene's sim.
-                        const w3d::render::Pose pre_pose{
-                            scene_sim->x(), scene_sim->y(),
-                            scene_sim->dx(), scene_sim->dy()};
                         const SimInput in = live.take();
                         scene_sim->tick(in);
                         // WS5: consume sim events and map them to audio.
@@ -1018,10 +1011,11 @@ int main(int argc, char** argv) {
                             play_sim_events(*audio_dev, bank, *scene_sim,
                                             args.sod, pad);
                         // Same live-scale rule as the legacy loop above.
-                        w3d::render::build_frame(
-                            frame, *scene_sim, pre_pose, prev_snap,
-                            prev_snap_count, prev_weapon_cooldown,
-                            weapon_shift, renderer.res_scale());
+                        w3d::render::build_frame(frame, *scene_sim, prev_snap,
+                                                 prev_snap_count,
+                                                 prev_weapon_cooldown,
+                                                 weapon_shift,
+                                                 renderer.res_scale());
                         prev_weapon_cooldown = scene_sim->weapon_cooldown();
                         prev_snap = frame.actor_snap;
                         prev_snap_count = frame.actor_snap_count;

@@ -129,7 +129,7 @@ VkSurfaceCapabilitiesKHR pick_caps(VkPhysicalDevice d, VkSurfaceKHR surface) {
 // UBO descriptor offsets DOWN (33796 read the 33792 slot, proven in M4), so
 // the padding is load-bearing; do not "compact" this table.
 //
-//   columns:      1280 x 32B @0          (t@0, h@8, tx@16, tex@24)
+//   columns:      1280 x 32B @0          (t@0, h@8, tx@16, tex@24, rawh@28)
 //   walls fog:    invstep @40960, on @40968      (16B)
 //   rowdist:      800 x 8B @40976        (floor/ceiling plane distance per
 //                 internal row; horizon row = 99.0 sentinel = full fog)
@@ -137,6 +137,9 @@ VkSurfaceCapabilitiesKHR pick_caps(VkPhysicalDevice d, VkSurfaceKHR surface) {
 //                 internal column)
 //   The five regions form ONE SSBO (the shader's Columns block); its base
 //   is 0 and the block ends at 57616.
+//   sprites:      256 x 56B @57856       (x0,y0,s,dist,th @0..40,
+//                 scale@40, sprite@44, rawh@48)
+//   sprites fog:  @72192 (= 57856 + 256*56; invstep + on, 16B)
 constexpr uint64_t kColumnsOff = 0;
 constexpr uint64_t kColumnsBlockEnd = 57616;  // descriptor range for b0
 constexpr uint64_t kWallsFogOff = 40960;      // in-block: after 1280 x 32B
@@ -144,14 +147,14 @@ constexpr uint64_t kRowDistOff = 40976;       // in-block: 8-aligned
 constexpr uint64_t kWloOff = 47376;           // in-block
 constexpr uint64_t kWhiOff = 52496;           // in-block
 constexpr uint64_t kSpritesOff = 57856;       // 256-aligned descriptor base
-constexpr uint64_t kSpritesFogOff = kSpritesOff + 256u * 48;  // 70144
-constexpr uint64_t kPaletteOff = 70400;       // 256-aligned descriptor base
-constexpr uint64_t kCountOff = 71424;         // UBO {spriteCount, scale}, 8B
-constexpr uint64_t kScratchOff = 71680;       // WS3 wall scratch: one u32 per
+constexpr uint64_t kSpritesFogOff = kSpritesOff + 256u * 56;  // 72192
+constexpr uint64_t kPaletteOff = 72448;       // 256-aligned descriptor base
+constexpr uint64_t kCountOff = 73472;         // UBO {spriteCount, scale}, 8B
+constexpr uint64_t kScratchOff = 73728;       // WS3 wall scratch: one u32 per
                                               // internal pixel (S=4 capacity:
                                               // 1280 x 800), column-major
 constexpr uint64_t kScratchSize = 1280u * 800u * 4u;  // 4096000
-constexpr uint64_t kFrameBufSize = kScratchOff + kScratchSize;  // 4167680
+constexpr uint64_t kFrameBufSize = kScratchOff + kScratchSize;  // 4169728
 static_assert(kColumnsOff % 256 == 0);
 static_assert(kSpritesOff % 256 == 0);
 static_assert(kPaletteOff % 256 == 0);
@@ -167,12 +170,14 @@ static_assert(kFrameBufSize % 256 == 0);
 struct ColumnUpload {
     double t, h, tx;
     std::uint32_t tex;
-    std::uint32_t pad;
+    std::uint32_t rawh;  // chain raw value (sprite z test)
 };
 struct SpriteUpload {
     double x0, y0, s, dist, th;
     std::uint32_t scale;
     std::uint32_t sprite;
+    std::uint32_t rawh;  // chain raw value (sprite z test)
+    std::uint32_t pad;
 };
 // The walls-pass fog params ride as two trailing doubles in the columns
 // SSBO (same UBO-corruption workaround as before). The scale is NOT here —
@@ -188,8 +193,9 @@ struct CountUpload {
 };
 static_assert(sizeof(ColumnUpload) == 32);
 static_assert(offsetof(ColumnUpload, tex) == 24);
-static_assert(sizeof(SpriteUpload) == 48);
+static_assert(sizeof(SpriteUpload) == 56);
 static_assert(offsetof(SpriteUpload, scale) == 40);
+static_assert(offsetof(SpriteUpload, rawh) == 48);
 static_assert(sizeof(FogUpload) == 16);
 static_assert(offsetof(FogUpload, on) == 8);
 static_assert(sizeof(CountUpload) == 8);
@@ -369,7 +375,7 @@ Renderer::Renderer(Window& window, VkInstance instance)
         binfo[3].range = 1024;
         binfo[4].buffer = frame_buf_;      // sprite records
         binfo[4].offset = kSpritesOff;
-        binfo[4].range = 256u * 48 + 16;   // + trailing fog doubles
+        binfo[4].range = 256u * 56 + 16;   // + trailing fog doubles
         binfo[5].buffer = frame_buf_;      // count UBO {spriteCount, scale}
         binfo[5].offset = kCountOff;
         binfo[5].range = 8;
@@ -885,7 +891,8 @@ void Renderer::render_frame(const Frame& f,
         ColumnUpload c{f.columns[static_cast<std::size_t>(i)].t,
                        f.columns[static_cast<std::size_t>(i)].h,
                        f.columns[static_cast<std::size_t>(i)].tx,
-                       f.columns[static_cast<std::size_t>(i)].tex, 0};
+                       f.columns[static_cast<std::size_t>(i)].tex,
+                       f.columns[static_cast<std::size_t>(i)].rawh};
         std::memcpy(base + kColumnsOff + static_cast<uint64_t>(i) * 32, &c,
                     sizeof(c));
         // M4 fog inputs (CPU side — see the offset notes): the wall union
@@ -920,20 +927,23 @@ void Renderer::render_frame(const Frame& f,
         std::memcpy(base + kWhiOff + ii * 4, &whi, 4);
     }
     // M5.1: floor/ceiling fog distance per screen row (static table). A
-    // floor point at distance D projects to row mid + (wallHeight/2)/D
-    // (eye at mid-wall height, floor 0.5 cells below the eye), i.e.
-    // D(row) = (wallHeight/2) / |row - mid| — column independent, nearest
-    // floor at the screen edge, full fog at the horizon row (99.0 sentinel,
-    // level 23). (Replaces M4's per-column slope t/h * |row-100|, which
-    // fogged the nearest floor rows the hardest — user-visible as a bright
-    // wall line with dark banded floor beyond it.)
+    // floor point at perpendicular distance D (from the player) projects
+    // to row mid + 109.375*S/(D + kFocal) (eye at mid-wall height, floor
+    // 0.5 cells below the eye; the original camera's focal point sits
+    // kFocal cells behind the player — P5.pre-WS7 bugfix #3), i.e.
+    // D(row) = kFogRowFocal*S / |row - mid| - kFocal — column independent,
+    // nearest floor at the screen edge, full fog at the horizon row (99.0
+    // sentinel, level 23). (Replaces M4's per-column slope t/h * |row-100|,
+    // which fogged the nearest floor rows the hardest — user-visible as a
+    // bright wall line with dark banded floor beyond it.)
     {
         static double rowdist[kRows * kMaxScale];
         for (uint32_t r = 0; r < H; ++r) {
             const double ar = std::abs(static_cast<double>(r) - mid);
             rowdist[r] =
                 (ar == 0.0) ? 99.0
-                            : (kWallHeight * static_cast<double>(S) / 2.0) / ar;
+                            : kFogRowFocal * static_cast<double>(S) / ar -
+                                kFocal;
         }
         std::memcpy(base + kRowDistOff, rowdist,
                     static_cast<size_t>(H) * sizeof(double));
@@ -941,8 +951,9 @@ void Renderer::render_frame(const Frame& f,
     for (uint32_t i = 0; i < kMaxSprites && i < static_cast<uint32_t>(f.sprite_count);
          ++i) {
         const auto& s = f.sprites[i];
-        SpriteUpload up{s.x0, s.y0, s.s, s.dist, s.th, s.scale, s.sprite};
-        std::memcpy(base + kSpritesOff + static_cast<uint64_t>(i) * 48, &up,
+        SpriteUpload up{s.x0, s.y0, s.s, s.dist, s.th, s.scale, s.sprite,
+                        s.rawh, 0};
+        std::memcpy(base + kSpritesOff + static_cast<uint64_t>(i) * 56, &up,
                     sizeof(up));
     }
     std::memcpy(base + kPaletteOff, palette.data(), 256 * 4);

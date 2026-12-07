@@ -20,6 +20,7 @@ struct Col {
     double h;
     double tx;
     uint tex;
+    uint rawh;
 };
 struct Spr {
     double x0;
@@ -29,6 +30,8 @@ struct Spr {
     double th;
     uint scale;
     uint sprite;
+    uint rawh;
+    uint pad;
 };
 layout(set = 0, binding = 0) buffer Columns { Col columns[1280]; } cb;
 
@@ -37,7 +40,7 @@ layout(set = 0, binding = 2) buffer SpriteAtlas { uint texel[]; } satlas;
 layout(set = 0, binding = 3) buffer Palette { uint color[256]; };
 // The fog params ride as two trailing doubles in the sprites SSBO (same
 // UBO-corruption workaround as walls.comp): absolute buffer offset
-// 57856 + 256*48 = 70144 (WS3 layout, see renderer.cpp).
+// 57856 + 256*56 = 72192 (WS3 layout, see renderer.cpp).
 layout(set = 0, binding = 4) buffer Sprites {
     Spr sprites[256];
     double fog_invstep;
@@ -76,12 +79,14 @@ void main() {
     if (x >= W || y >= H)
         return;
 
-    double z = cb.columns[x].t;  // column ray distance (reference zIndex)
+    double zraw = cb.columns[x].rawh;  // column chain raw height (z test)
 
     for (uint i = 0; i < counts.spriteCount; ++i) {
         const Spr sp = sb.sprites[i];
-        if (sp.dist >= z)
-            continue;  // z test (reference drawScaledPixel)
+        if (sp.rawh <= zraw)
+            continue;  // z test: original ScaleShape (wallheight >= height
+                       // -> obscured); the fudged sprite height wins over a
+                       // wall slightly behind it, exactly as in the original
         double u = double(x) - sp.x0;
         if (u < 0.0)
             continue;

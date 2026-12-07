@@ -41,15 +41,60 @@ struct WallTimerLookup {
 void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
     const WallTimerLookup wall_lookup{sim.pushwalls()};
     // WS3: the DDA runs one ray per internal column, over W = 320*scale
-    // columns, with the reference wall height scaled by the same factor
-    // (wallHeight = pixelWidth / (2*fov) = 160*scale). At scale 1 every
-    // operand is exactly the reference 320x200 value (bit-identical).
+    // columns. P5.pre-WS7 bugfix #3/#4: the ray angles come from the
+    // original id pixelangle geometry (72 deg FOV, ray_tangent), the DDA
+    // runs from the FOCAL POINT (kFocal behind the player along the view
+    // axis — the original's viewx/viewy, WL_DRAW.C WallRefresh), and the
+    // wall height is the original heightnumerator chain at the focal
+    // distance (the DDA parameter t is the perpendicular distance from the
+    // focal point = the original's CalcHeight nx). rec.t stores the
+    // PLAYER-frame distance (t - kFocal) so the fog row table and the
+    // sprite fog stay in one coordinate system.
+    //
+    // Starting cell: the original DDA (AsmRefresh) initializes
+    // xtile = focaltx + xtilestep — the focal cell itself is never
+    // tested. In the original that cannot matter (PLAYERSIZE == MINDIST
+    // = 0.34375 > FOCALLENGTH = 0.33984 keeps the focal point out of wall
+    // cells), but our 0.25 collision radius is smaller, so the focal
+    // point can sit in a wall cell when the player hugs a wall behind
+    // them. The faithful behavior is the original's structure: the ray
+    // begins inside the cell and simply exits it (the pre-step below); a
+    // wall there is behind the image plane and occludes nothing.
     const int W = kColumns * static_cast<int>(scale);
-    const double wall_height = kWallHeight * static_cast<double>(scale);
+
+    auto map0 = [&](int x, int y) -> std::uint16_t {
+        if (x < 0 || y < 0 || x >= 64 || y >= 64)
+            return kOobWall;
+        return f.plane0[static_cast<std::size_t>(y) * 64 + x];
+    };
+    auto map1 = [&](int x, int y) -> std::uint16_t {
+        if (x < 0 || y < 0 || x >= 64 || y >= 64)
+            return 0;
+        return f.plane1[static_cast<std::size_t>(y) * 64 + x];
+    };
+
+    // Focal point (original DDA origin, WL_DRAW.C WallRefresh).
+    const double focx = f.px - kFocal * f.pdx;
+    const double focy = f.py - kFocal * f.pdy;
+
+    // Wide-post state (the original's lastside/lastintercept/lasttilehit/
+    // postsource plus the post's first-column height): HitVertWall /
+    // HitHorizWall / Hit*Door copy the post's first column height into
+    // every later column of the same post (wallheight[pixx] =
+    // wallheight[pixx-1]) when they hit the same wall face (same side,
+    // same intercept cell, same tile) at the same texel column — so both
+    // the drawn height and the sprite z-test use the post's height.
+    int post_side = -1;       // -1 none, 1 NS wall, 0 EW wall, 2 door
+    int post_intercept = 0;   // the hit cell (x for NS, y for EW walls)
+    std::uint16_t post_tile = 0;
+    int post_texcol = 0;
+    double post_h = 0.0;
+    std::uint32_t post_rawh = 0;
 
     for (int i = 0; i < W; ++i) {
-        // current column position on the camera plane (reference: shift)
-        const double shift = kFov * ((i << 1) - W) / W;
+        // current column's ray tangent (original pixelangle geometry,
+        // signed: negative left)
+        const double shift = ray_tangent(i, W);
         // direction of the ray
         double dx = f.pdx - shift * f.pdy;
         double dy = f.pdy + shift * f.pdx;
@@ -60,41 +105,52 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
         // take absolute values of ray direction
         dx = stepx * dx;
         dy = stepy * dy;
-        // cell position of the ray on the map (starting from the player)
-        int cx = static_cast<int>(js_trunc(f.px));
-        int cy = static_cast<int>(js_trunc(f.py));
-        // remaining fractional distance to the next cell (0 < rfx, rfy <= 1)
-        const double fx = f.px - std::floor(f.px);
-        const double fy = f.py - std::floor(f.py);
+        // DDA origin: the focal point (the original's viewx/viewy).
+        // cell position of the ray on the map
+        int cx = static_cast<int>(js_trunc(focx));
+        int cy = static_cast<int>(js_trunc(focy));
+        // remaining distance to the next cell (0 <= rfx, rfy <= 1). A ray
+        // exactly on a cell boundary has a zero step there; the
+        // unconditional pre-step below consumes it in one move (the
+        // original's xpartial == 0 case: the adjacent cell is simply
+        // tested first, at the same t).
+        const double fx = focx - std::floor(focx);
+        const double fy = focy - std::floor(focy);
         double rfx = stepx > 0 ? 1 - fx : fx;
-        if (rfx == 0) {
-            rfx = 1;
-            cx += stepx;
-        }
         double rfy = stepy > 0 ? 1 - fy : fy;
-        if (rfy == 0) {
-            rfy = 1;
-            cy += stepy;
-        }
 
         // total time traveled by the ray
         double t = 0;
+
+        // The original DDA never tests the focal cell (AsmRefresh starts
+        // at focaltx + xtilestep): take the first step unconditionally,
+        // so a ray whose focal point sits in a wall cell (possible with
+        // our 0.25 collision radius) simply exits it.
+        if (rfx * dy <= rfy * dx) {
+            const double dt = rfx / dx;
+            t += dt;
+            rfx = 1;
+            cx += stepx;
+            rfy -= dt * dy;
+        } else {
+            const double dt = rfy / dy;
+            t += dt;
+            rfy = 1;
+            cy += stepy;
+            rfx -= dt * dx;
+        }
 
         // index of tile to display
         int texture_index = 0;
         // coordinate on the wall tile where the ray hit (0 <= tx < 1)
         double tx = 0;
-
-        auto map0 = [&](int x, int y) -> std::uint16_t {
-            if (x < 0 || y < 0 || x >= 64 || y >= 64)
-                return kOobWall;
-            return f.plane0[static_cast<std::size_t>(y) * 64 + x];
-        };
-        auto map1 = [&](int x, int y) -> std::uint16_t {
-            if (x < 0 || y < 0 || x >= 64 || y >= 64)
-                return 0;
-            return f.plane1[static_cast<std::size_t>(y) * 64 + x];
-        };
+        // this column's wide-post classification: -1 = no post (pushwall
+        // hit or door pass-through), else the side hit (1 NS / 0 EW / 2
+        // door) and its face key (cell, tile, 6-bit texel column).
+        int hit_side = -1;
+        int hit_cell = 0;
+        std::uint16_t hit_tile = 0;
+        int hit_texcol = 0;
 
         while (true) {
             const std::uint16_t m0 = map0(cx, cy);
@@ -147,21 +203,46 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                     // NS wall
                     texture_index = 2 * static_cast<int>(m0) - 1;
                     // fix texture orientation depending on ray direction
+                    // (exactly the original's (yintercept>>4)&0xfc0 with
+                    // the mirror for xtilestep < 0 — see the key below)
                     tx = stepx * stepy > 0 ? 1 - rfy : rfy;
+                    hit_side = wall_shift == 0 ? 1 : -1;
+                    hit_cell = cx;
+                    hit_tile = m0;
+                    // 6-bit texel-column key: the hit y in 16.16 fixed
+                    // point, (x >> 10) & 63 — the original's
+                    // (yintercept>>4) & 0xfc0.
+                    const int64_t yhit =
+                        (stepy > 0 ? cy + 1 : cy) * 65536 -
+                        static_cast<int64_t>(std::llround(
+                            (stepy > 0 ? rfy : -rfy) * 65536.0));
+                    hit_texcol = static_cast<int>((yhit >> 10) & 63);
+                    if (stepx < 0)
+                        hit_texcol = 63 - hit_texcol;
                 } else {
                     // EW wall
                     texture_index = 2 * static_cast<int>(m0) - 2;
                     // fix texture orientation depending on ray direction
                     tx = stepx * stepy < 0 ? 1 - rfx : rfx;
+                    hit_side = wall_shift == 0 ? 0 : -1;
+                    hit_cell = cy;
+                    hit_tile = m0;
+                    const int64_t xhit =
+                        (stepx > 0 ? cx + 1 : cx) * 65536 -
+                        static_cast<int64_t>(std::llround(
+                            (stepx > 0 ? rfx : -rfx) * 65536.0));
+                    hit_texcol = static_cast<int>((xhit >> 10) & 63);
+                    if (stepy > 0)
+                        hit_texcol = 63 - hit_texcol;
                 }
                 break;
             } else if (m0 <= 101) {
                 // hit a door
                 const double door_shift = f.door_shift[static_cast<std::size_t>(cy) * 64 + cx];
                 if (m0 % 2 == 0) {
-                    // NS door
+                    // NS door: central line at x = cx + 0.5
                     if (rfx >= .5 && (rfx - .5) * dy < rfy * dx) {
-                        // ray hits the central door line
+                        // ray crosses the central line within the tile
                         const double dt = (rfx - .5) / dx;
                         t += dt;
                         rfy -= dt * dy;
@@ -169,7 +250,17 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                         tx = stepy > 0 ? 1 - rfy : rfy;
                         tx -= door_shift;
                         if (tx >= 0) {
-                            // ray hits the door
+                            // door is closed at the crossing: draw it
+                            hit_side = 2;
+                            hit_tile = m0;
+                            // key: (yintercept - doorposition)>>4 & 0xfc0
+                            const int64_t yhit =
+                                (stepy > 0 ? cy + 1 : cy) * 65536 -
+                                static_cast<int64_t>(std::llround(
+                                    (stepy > 0 ? rfy : -rfy) * 65536.0)) -
+                                static_cast<int64_t>(std::llround(
+                                    door_shift * 65536.0));
+                            hit_texcol = static_cast<int>((yhit >> 10) & 63);
                             switch (m0) {
                             case 90: texture_index = 99; break;
                             case 92: texture_index = 105; break;
@@ -180,28 +271,15 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                             break;
                         }
                     }
-                    if (rfx * dy >= rfy * dx) {
-                        // hit the side wall
-                        const double dt = rfy / dy;
-                        t += dt;
-                        rfx -= dt * dx;
-                        rfy = 1;
-                        cy += stepy;
-                        texture_index = 100;
-                        tx = stepx > 0 ? 1 - rfx : rfx;
-                        break;
-                    } else {
-                        // pass through
-                        const double dt = rfx / dx;
-                        t += dt;
-                        rfy -= dt * dy;
-                        rfx = 1;
-                        cx += stepx;
-                    }
+                    // Otherwise the door is open at the crossing (or the
+                    // central line lies outside this tile): the ray passes
+                    // through the door tile (the original's continuevert —
+                    // the door frames are ordinary adjacent wall tiles in
+                    // the original maps, not drawn by the door tile).
                 } else {
-                    // EW door
+                    // EW door: central line at y = cy + 0.5
                     if (rfy >= .5 && (rfy - .5) * dx < rfx * dy) {
-                        // ray hits the central door line
+                        // ray crosses the central line within the tile
                         const double dt = (rfy - .5) / dy;
                         t += dt;
                         rfx -= dt * dx;
@@ -209,7 +287,16 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                         tx = stepx > 0 ? 1 - rfx : rfx;
                         tx -= door_shift;
                         if (tx >= 0) {
-                            // ray hits the door
+                            // door is closed at the crossing: draw it
+                            hit_side = 2;
+                            hit_tile = m0;
+                            const int64_t xhit =
+                                (stepx > 0 ? cx + 1 : cx) * 65536 -
+                                static_cast<int64_t>(std::llround(
+                                    (stepx > 0 ? rfx : -rfx) * 65536.0)) -
+                                static_cast<int64_t>(std::llround(
+                                    door_shift * 65536.0));
+                            hit_texcol = static_cast<int>((xhit >> 10) & 63);
                             switch (m0) {
                             case 91: texture_index = 98; break;
                             case 93: texture_index = 104; break;
@@ -220,24 +307,7 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                             break;
                         }
                     }
-                    if (rfy * dx >= rfx * dy) {
-                        // hit the side wall
-                        const double dt = rfx / dx;
-                        t += dt;
-                        rfy -= dt * dy;
-                        rfx = 1;
-                        cx += stepx;
-                        texture_index = 101;
-                        tx = stepy > 0 ? 1 - rfy : rfy;
-                        break;
-                    } else {
-                        // pass through
-                        const double dt = rfy / dy;
-                        t += dt;
-                        rfx -= dt * dy;
-                        rfy = 1;
-                        cy += stepy;
-                    }
+                    // Otherwise pass through (the original's continuehoriz).
                 }
             }
             // move to the next cell
@@ -259,10 +329,43 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
         }
 
         ColumnRecord& rec = f.columns[static_cast<std::size_t>(i)];
-        rec.t = t;
-        rec.h = wall_height / (2 * t);
+        // Perpendicular distance from the focal point (the original's
+        // CalcHeight nx): the DDA parameter t (the DDA runs from the
+        // focal point).
+        rec.t = t - kFocal;  // player-frame (fog coordinate)
         rec.tx = tx;
         rec.tex = static_cast<std::uint32_t>(texture_index);
+
+        // Height chain (original CalcHeight at the focal distance), then
+        // the wide-post reuse: a column that hit the same face (side +
+        // intercept cell + tile) at the same texel column as the post's
+        // first column copies its height (wallheight[pixx] =
+        // wallheight[pixx-1]) — the post's value drives both the draw and
+        // the sprite z-test. Doors compare without the intercept cell
+        // (the original's Hit*Door condition); pushwall hits and door
+        // pass-throughs break the post.
+        std::uint32_t rawh = static_cast<std::uint32_t>(wall_height_raw(t));
+        double h = wall_half_height(t, scale);
+        if (hit_side >= 0) {
+            const bool reuse = post_side == hit_side &&
+                               (hit_side == 2 || hit_cell == post_intercept) &&
+                               hit_tile == post_tile &&
+                               hit_texcol == post_texcol;
+            if (reuse) {
+                rawh = post_rawh;
+                h = post_h;
+            }
+            post_side = hit_side;
+            post_intercept = hit_cell;
+            post_tile = hit_tile;
+            post_texcol = hit_texcol;
+            post_h = h;
+            post_rawh = rawh;
+        } else {
+            post_side = -1;
+        }
+        rec.h = h;
+        rec.rawh = rawh;
     }
 }
 
@@ -272,21 +375,35 @@ inline double js_round(double x) { return std::floor(x + 0.5); }
 void build_sprites(Frame& f, const Simulation& sim, std::uint32_t scale) {
     const auto& level = sim.level();
     // WS3: sprite screen geometry is authored in the internal pixel space
-    // (W x H) with the scaled wall height — the reference drawThings /
-    // drawSprite formulas with pixelWidth/height and wallHeight scaled by
-    // the same factor. At scale 1 every value is the reference 320x200 one.
+    // (W x H). P5.pre-WS7 bugfix #3/#4 + this session: the per-thing
+    // projection is the ORIGINAL id thing code (TransformTile/
+    // TransformActor, WL_DRAW.C): distance from the FOCAL point (the
+    // original's viewx/viewy is the focal point) minus the object-size
+    // fudge (ACTORSIZE 0x4000 for active objects, 0x2000 for static
+    // things), x offset with the C integer arithmetic (ny*218/nx,
+    // truncated), centerx = viewwidth/2 - 1, sprite height from the
+    // original raw chain (drawn full = 2 * the shared scaler index,
+    // stepbytwo at idx >= 80) with the ScaleShape culls (raw >> 3
+    // outside [1, kMaxScaler]). The weapon stays a fixed screen-space
+    // sprite (the original's weaponscale is a constant; the reference's
+    // 192-px zoom-2 height is kept).
     const int W = kColumns * static_cast<int>(scale);
     const int H = kRows * static_cast<int>(scale);
-    const double wall_height = kWallHeight * static_cast<double>(scale);
 
-    // Collect renderable things (reference drawThings input), then order
-    // them NEAREST-FIRST. The reference draws them farthest-first (painter's
-    // algorithm), so the nearest covering sprite is the last one drawn and
-    // wins; the compute shader tests records in array order and stops at the
-    // first covering one, which is the same result when the array is
-    // nearest-first.
+    // Collect renderable things, then order them by the ORIGINAL fudged
+    // focal distance (nearest-first). The original draws ascending
+    // viewheight (the fudged raw height, so LARGEST = nearest last, on
+    // top); the compute shader tests records in array order and stops at
+    // the first covering one, so nearest-first is the same result. The
+    // fudge differs by class (0x4000 actors / 0x2000 statics), so the key
+    // is rx + fudge, not rx alone — a static at rx 5.0 sorts behind an
+    // actor at rx 5.1 in the original (5.215 vs 5.19 fudged). Ties (equal
+    // fudged distance): the original's vislist has statics first and
+    // actors after, so actors win the tie (drawn later); a stable sort
+    // with the active flag as secondary key reproduces that.
     struct Thing {
         double rx = 0, ry = 0;
+        bool active = false;
         const game::Actor* a;
     };
     std::vector<Thing> things;
@@ -294,18 +411,29 @@ void build_sprites(Frame& f, const Simulation& sim, std::uint32_t scale) {
     for (const auto& a : level.actors) {
         if (a.removed)
             continue;
-        // Thing.update: relative coordinates in the player's frame. The
-        // reference runs this BEFORE player.update() moves the player, so
-        // the pose is the tick's starting pose (f.sp_*), one tick stale
-        // relative to the wall DDA when the player is in motion.
-        const double rx0 = a.wx() - f.sp_px;
-        const double ry0 = a.wy() - f.sp_py;
-        const double rx = rx0 * f.sp_pdx + ry0 * f.sp_pdy;
-        const double ry = -rx0 * f.sp_pdy + ry0 * f.sp_pdx;
-        things.push_back({rx, ry, &a});
+        // The original uses ONE view (viewx/viewy/viewsin/viewcos, from
+        // the current player) for both the walls and the things in the
+        // same ThreeDRefresh: project from the LIVE pose.
+        const bool active =
+            a.def != nullptr &&
+            (a.def->kind == game::ActorKind::kEnemy ||
+             a.def->kind == game::ActorKind::kBoss ||
+             a.def->kind == game::ActorKind::kGhost);
+        const double rx0 = a.wx() - f.px;
+        const double ry0 = a.wy() - f.py;
+        const double rx = rx0 * f.pdx + ry0 * f.pdy;
+        const double ry = -rx0 * f.pdy + ry0 * f.pdx;
+        things.push_back({rx, ry, active, &a});
     }
-    std::stable_sort(things.begin(), things.end(),
-                     [](const Thing& p, const Thing& q) { return p.rx < q.rx; });
+    std::stable_sort(things.begin(), things.end(), [](const Thing& p,
+                                                      const Thing& q) {
+        // Ascending fudged focal distance (= descending raw height).
+        const double kp = p.rx + (p.active ? 0x4000 : 0x2000) / 65536.0;
+        const double kq = q.rx + (q.active ? 0x4000 : 0x2000) / 65536.0;
+        if (kp != kq)
+            return kp < kq;
+        return p.active < q.active;  // statics first, actors after (ties)
+    });
 
     // The weapon is drawn last by the reference (on top of everything, no
     // z test). In the nearest-first shader order it must therefore come
@@ -320,32 +448,65 @@ void build_sprites(Frame& f, const Simulation& sim, std::uint32_t scale) {
         w.s = height / 64.0;
         w.scale = static_cast<std::uint32_t>(std::ceil(height / 64.0));
         w.sprite = f.weapon_sprite;
-        w.dist = 0.0;  // always passes the z test (reference: no z test)
+        w.dist = 0.0;  // always un-fogged (reference: no fog on the weapon)
         w.th = height;
+        w.rawh = 0xFFFFFFFFu;  // passes the z test (reference: no z test)
     }
 
-    // Things, nearest first. The reference's early `return` on
-    // rx < radius is equivalent here as a per-thing skip: those things are
-    // behind the screen and the rest (farther) are still rendered.
+    // Things, nearest first. The original draws no cull but the fudged
+    // focal distance below MINDIST (which also culls everything behind
+    // the player) — the reference's rx < radius early return is not 1992
+    // behavior, so it is dropped.
     for (const auto& th : things) {
-        if (th.rx < game::kRadius)
-            continue;  // behind the screen
         if (std::abs(th.ry) > th.rx + 1)
-            continue;  // out of field of view
+            continue;  // out of field of view (conservative; dead at 72 deg)
+        // Original thing distance (TransformActor/TransformTile): from the
+        // focal point, minus the object-size fudge — ACTORSIZE 0x4000 for
+        // active objects (enemies/bosses/ghosts), 0x2000 for static things
+        // (props/pickups/dead guards); below MINDIST the thing is not
+        // drawn at all (the id's `return false` path).
+        const double nxg = (th.rx + kFocal) * 65536.0 -
+                           static_cast<double>(th.active ? 0x4000 : 0x2000);
+        if (nxg < 0x5800)
+            continue;
         if (out >= kMaxSprites)
             break;
 
-        const double h = wall_height / th.rx;
+        // Sprite height: the original chain's RAW value (idiv by the HIGH
+        // WORD of nx, as in TransformTile/TransformActor) and the ScaleShape
+        // culls: scale = raw >> 3 must fall in [1, kMaxScaler] ("too close
+        // or far away"). Drawn full = 2 * the SHARED scaler index
+        // (stepbytwo: at idx >= 80 three indices share one scaler,
+        // WL_SCALE.C SetupScaling), then scaled by S.
+        const std::uint64_t nx8 =
+            static_cast<std::uint64_t>(std::floor(nxg)) >> 8;
+        const std::uint64_t raw = kHeightNumerator / nx8;
+        const std::uint64_t scl = raw >> 3;
+        if (scl == 0u || scl > kMaxScaler)
+            continue;
+        const std::uint64_t hfull = 2 * scaler_height_index(scl);
+        const double h =
+            static_cast<double>(hfull) * static_cast<double>(scale);
         SpriteRecord& r = f.sprites[out];
-        // Reference drawThings: tx/ty use JS ~~ (truncation toward zero),
-        // which differs from floor for negative non-integers (close sprites
-        // can project partly off-screen).
-        r.x0 = js_trunc((th.ry / th.rx + kFov) * wall_height - h / 2.0);
+        // Original x: dispx = centerx + ny*scale/nx in C INTEGER arithmetic
+        // (fixed/long types: the product first, then a truncate-toward-zero
+        // divide; scale = 218), minus half the (square) sprite. centerx =
+        // viewwidth/2 - 1 (SetViewSize): the S=1-space center 160 with the
+        // 1-px bias applied after scaling. Sub-terms are world quantities,
+        // so they scale exactly by v*S.
+        const std::int64_t ny =
+            static_cast<std::int64_t>(std::llround(th.ry * 65536.0));
+        const std::int64_t nx = static_cast<std::int64_t>(std::floor(nxg));
+        const std::int64_t xoff = (ny * 218) / nx;
+        const double v = 160.0 + static_cast<double>(xoff) -
+                         static_cast<double>(hfull) / 2.0;
+        r.x0 = js_trunc(v * static_cast<double>(scale)) - 1.0;
         r.y0 = js_trunc((H - h) / 2.0);
         r.s = h / 64.0;
         r.scale = static_cast<std::uint32_t>(std::ceil(h / 64.0));
         r.dist = th.rx;
         r.th = h;
+        r.rawh = static_cast<std::uint32_t>(raw);
 
         std::uint32_t idx = th.a->sprite;
         if (th.a->def != nullptr && th.a->def->orientable) {
@@ -354,9 +515,10 @@ void build_sprites(Frame& f, const Simulation& sim, std::uint32_t scale) {
             // sprite pose. Math.round is applied to (angle steps - direction)
             // as a whole.
             const double ang = std::atan2(th.a->wx() - f.px, th.a->wy() - f.py);
-            const double v = js_round(4.0 * ang / std::numbers::pi_v<double> -
-                                      static_cast<double>(th.a->direction));
-            idx += static_cast<std::uint32_t>((static_cast<long>(v) + 16) % 8);
+            const double face =
+                js_round(4.0 * ang / std::numbers::pi_v<double> -
+                         static_cast<double>(th.a->direction));
+            idx += static_cast<std::uint32_t>((static_cast<long>(face) + 16) % 8);
         }
         r.sprite = idx;
         ++out;
@@ -427,10 +589,10 @@ void effective_palette(const Flash& fl,
     }
 }
 
-void build_frame(Frame& f, const Simulation& sim, const Pose& prev_pose,
+void build_frame(Frame& f, const Simulation& sim,
                  const std::array<Frame::ActorSnap, kMaxSprites>& prev_snap,
-                 int prev_snap_count, int prev_weapon_cooldown,
-                 int weapon_shift, std::uint32_t scale) {
+                 int prev_snap_count, int prev_weapon_cooldown, int weapon_shift,
+                 std::uint32_t scale) {
     scale = std::clamp<std::uint32_t>(scale, 1, kMaxScale);
     f.scale = scale;
     const auto& level = sim.level();
@@ -439,10 +601,6 @@ void build_frame(Frame& f, const Simulation& sim, const Pose& prev_pose,
     f.py = sim.y();
     f.pdx = sim.dx();
     f.pdy = sim.dy();
-    f.sp_px = prev_pose.x;
-    f.sp_py = prev_pose.y;
-    f.sp_pdx = prev_pose.dx;
-    f.sp_pdy = prev_pose.dy;
     const int ws = static_cast<int>(
                        weapon_sprite(sim.weapon_cooldown(), prev_weapon_cooldown)) +
                    weapon_shift;

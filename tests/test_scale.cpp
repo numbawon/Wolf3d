@@ -1,27 +1,33 @@
-// tests/test_scale.cpp — WS3 scale-math unit tests.
+// tests/test_scale.cpp — WS3 scale-math unit tests + P5.pre-WS7 bugfix #3
+// camera constants.
 //
 // The internal render scale S (1..4) parameterizes the CPU frame build
-// (frame.cpp): W = 320*S columns, wall height 160*S, pixel space
-// (320*S, 200*S). These tests pin the cross-scale invariants that make
-// the S=1 pixel-diff baseline (scratch w3d_ref workflow, 0/64000)
-// meaningful:
+// (frame.cpp): W = 320*S columns, pixel space (320*S, 200*S). These tests
+// pin the cross-scale invariants:
 //   - clamp: scale 0 -> 1, 99 -> 4 (kMaxScale);
 //   - even-column identity: at S=2, internal column 2i casts exactly the
-//     same ray as S=1 column i (shift = fov*((2i)<<1 - 640)/640 ==
-//     fov*(i<<1 - 320)/320 in exact integer/double arithmetic), so t, tx,
-//     tex are bit-identical and h is exactly doubled (wall_height scales
-//     by S: fl(320/(2t)) == 2*fl(160/(2t)), IEEE scaling by 2 commutes
-//     with round-to-nearest);
-//   - sprite geometry: th, s, and the weapon's x0 double exactly (IEEE
-//     scaling by 2 commutes with round-to-nearest); a thing's x0 lands on
-//     {2*x0, 2*x0+1} and y0 on {2*y0, 2*y0+1} by the trunc parity, and
-//     dist / sprite index are scale-independent;
+//     same ray as S=1 column i — the S>1 geometry is a tangent-space
+//     supersample of the S=1 (original table) projection (even columns
+//     bit-identical, odd columns tan-midpoints), so t, tx, tex are
+//     bit-identical and h is exactly doubled (the wall chain's output is
+//     an integer px value scaled by S: (hfull/2)*2 == 2*(hfull/2) exactly);
+//   - sprite geometry: th, s double exactly (IEEE scaling by 2); a thing's
+//     x0 = trunc(S*v) with v a world quantity lands on {2*x0, 2*x0+1} by
+//     the trunc parity, and y0/dist/sprite index scale the same way;
 //   - the weapon record (no truncation ambiguity) doubles exactly.
-// S=1 itself is pinned by the full-frame pixel-diff harness.
+//   - camera (bugfix #3): the original id 1992 projection constants
+//     (FOCALLENGTH/MINDIST in cells, the 72-deg edge angle of the
+//     pixelangle table, the heightnumerator chain value) are pinned here;
+//     the S=1 full-frame pixel-diff harness (scratch w3d_ref workflow)
+//     verifies the geometry end-to-end against an independent model of the
+//     ORIGINAL camera (the old JS-reference pixel baseline is superseded —
+//     the reference's fov=1 90-degree camera was a simplification).
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numbers>
 #include <vector>
 
 #include "game/level.hpp"
@@ -72,7 +78,7 @@ const char* g_current = "?";
     } while (0)
 
 // A 17x17 room (x 4..20, y 4..20) in a wall box, player at (6.5, 12.5)
-// facing east, with a guard 5.5 cells ahead and two ammo clips off-axis.
+// facing east, with a guard 6.0 cells ahead and two ammo clips off-axis.
 Simulation make_sim() {
     Map m;
     m.name = "scale-synthetic";
@@ -90,9 +96,8 @@ Simulation make_sim() {
 
 Frame build(const Simulation& sim, std::uint32_t scale) {
     Frame f{};
-    const Pose pose{sim.x(), sim.y(), sim.dx(), sim.dy()};
     std::array<Frame::ActorSnap, w3d::render::kMaxSprites> snap{};
-    w3d::render::build_frame(f, sim, pose, snap, 0, 0, 0, scale);
+    w3d::render::build_frame(f, sim, snap, 0, 0, 0, scale);
     return f;
 }
 
@@ -101,7 +106,114 @@ void test_scale_constants() {
     CHECK_EQ(w3d::render::kMaxScale, 4);
     CHECK_EQ(w3d::render::kColumns * w3d::render::kMaxScale, 1280);
     CHECK_EQ(w3d::render::kRows * w3d::render::kMaxScale, 800);
-    CHECK(w3d::render::kWallHeight == 160.0);
+    CHECK_EQ(w3d::render::kMaxScaler, 239u);  // SetupScaling(320*1.5)
+}
+
+void test_camera_original() {
+    g_current = "camera_original";
+    // Original id constants in cells (1 tile = 65536 global units).
+    CHECK(w3d::render::kFocal == 22272.0 / 65536.0);
+    CHECK(w3d::render::kMinDistCells == 22528.0 / 65536.0);
+    CHECK_EQ(w3d::render::kHeightNumerator, 223232u);
+    // The pixelangle table: the central PAIR is both 0; the edges land on
+    // exactly 36.0 deg (360 fine units) -> 72 deg horizontal FOV.
+    CHECK(w3d::render::ray_tangent(159, 320) == 0.0);
+    CHECK(w3d::render::ray_tangent(160, 320) == 0.0);
+    const double edge = w3d::render::ray_tangent(319, 320);
+    CHECK(edge > 0.0);
+    CHECK(std::abs(std::atan(edge) * 180.0 / 3.14159265358979323846 - 36.0) <
+          0.0001);
+    // Fine-angle quantization: the edge is 36.0 deg, not the unquantized
+    // 36.005... deg of the raw atan(j*204.8/44800) ratio.
+    const double unquantized = std::atan(32563.0 / 44800.0);
+    CHECK(std::abs(std::atan(edge) - unquantized) > 1e-5);
+    // Wall chain: a 1-tile wall 1 tile ahead of the player (d = 1 + focal
+    // from the focal point) reads raw = 650 (223232 // (d>>8)) -> idx 81,
+    // which at S=1 is drawn with the SHARED stepbytwo scaler (SetupScaling:
+    // at idx >= 80 the group leaders 80, 83, 86, ... are built and each
+    // leads a group of three), so 81 renders the height-160 scaler: 160 px
+    // full = 80 px half in the 160-px view.
+    CHECK_EQ(w3d::render::wall_height_raw(1.0 + w3d::render::kFocal),
+             650u);
+    CHECK(w3d::render::wall_half_height(1.0 + w3d::render::kFocal, 1) ==
+          80.0);
+    // 2 tiles ahead: raw 372 -> (372 & ~7) >> 3 = 46 px half (the old
+    // non-quantized chain gave 46.5 — the mask is load-bearing).
+    CHECK_EQ(w3d::render::wall_height_raw(2.0 + w3d::render::kFocal),
+             372u);
+    CHECK(w3d::render::wall_half_height(2.0 + w3d::render::kFocal, 1) ==
+          46.0);
+    CHECK(w3d::render::wall_half_height(2.0 + w3d::render::kFocal, 4) ==
+          184.0);
+    // The S=2 even-column identity of the ray table.
+    for (int i = 0; i < 320; ++i)
+        CHECK(w3d::render::ray_tangent(2 * i, 640) ==
+              w3d::render::ray_tangent(i, 320));
+}
+
+// Focal-origin DDA (bugfix #3): rays are cast from the focal point
+// (viewx = px - FOCALLENGTH*dx, the original's WallRefresh origin), not
+// the player. On the synthetic map (room open at x,y 4..20, player at
+// (6.5, 12.5) facing east) the closed-form hits are:
+//   center column 159: east wall face x=21. All quantities are dyadic
+//     (exact): t = 21 - focx = 14.83984375, rec.t = t - kFocal = 14.5,
+//     rawh = 223232 // ((rec.t + kFocal)*65536 >> 8) = 223232 // 3799 = 58,
+//     h = (58 & ~7) >> 3 = 7 (half);
+//   edge column 0 (ray at -36 deg, the pixelangle edge angle): the ray
+//     hits the north wall face y=4 at x = focx + 8.5/tan(36 deg). The DDA
+//     enters the wall cell through the y boundary (EW wall, stepx*stepy <
+//     0) so tx = 1 - rfx = frac(x_hit). THIS IS THE DISCRIMINATOR: a
+//     player-origin DDA would give frac(6.5 + 8.5/tan36) ~ 0.1993 instead
+//     of frac(x_hit) ~ 0.8594 — same wall, same distance, different
+//     texture offset, exactly the original's pinhole behavior;
+//   edge column 319: mirror image across the center (frac -> 1 - frac).
+void test_camera_dda() {
+    g_current = "camera_dda";
+    const double tan36 = std::tan(360.0 * std::numbers::pi / 1800.0);
+    const double focx = 6.5 - w3d::render::kFocal;
+    const Simulation sim = make_sim();
+    const Frame f = build(sim, 1);
+
+    const auto& c = f.columns[159];
+    CHECK(c.t == 14.5);  // exact (dyadic)
+    CHECK_EQ(c.rawh, 58u);
+    CHECK(c.h == 7.0);  // (58 & ~7) >> 3 half
+
+    const double t_edge = 8.5 / tan36;  // x displacement to the y=4 face
+    const double x_hit = focx + t_edge;
+    const double tx_l = x_hit - std::floor(x_hit);
+    const auto& l = f.columns[0];
+    CHECK(std::abs(l.t - (t_edge - w3d::render::kFocal)) < 1e-9);
+    CHECK(std::abs(l.tx - tx_l) < 1e-9);
+    CHECK_EQ(l.rawh, 74u);
+
+    const auto& r = f.columns[319];
+    CHECK(std::abs(r.t - (t_edge - w3d::render::kFocal)) < 1e-9);
+    CHECK(std::abs(r.tx - (1.0 - tx_l)) < 1e-9);
+    CHECK_EQ(r.rawh, 74u);
+
+    // Guard 6.0 cells straight ahead (cell 12.5 vs player 6.5; active
+    // actor: 0x4000 fudge): the fudged focal distance runs through the
+    // raw chain; hfull = (raw & ~7) >> 2, x0 carries the centerx =
+    // viewwidth/2 - 1 bias applied after scaling.
+    const double nx = (6.0 + w3d::render::kFocal) * 65536.0 - 0x4000;
+    const std::uint64_t nx8 =
+        static_cast<std::uint64_t>(std::floor(nx)) >> 8;
+    const std::uint64_t raw = w3d::render::kHeightNumerator / nx8;
+    const std::uint64_t hfull = (raw & ~7u) >> 2;
+    bool found = false;
+    for (int j = 1; j < f.sprite_count; ++j) {
+        const auto& s = f.sprites[static_cast<std::size_t>(j)];
+        if (s.dist < 5.9 || s.dist > 6.1)
+            continue;
+        found = true;
+        CHECK_EQ(s.rawh, static_cast<std::uint32_t>(raw));
+        CHECK(s.th == static_cast<double>(hfull));
+        CHECK(s.x0 == 160.0 - static_cast<double>(hfull) / 2.0 - 1.0);
+        CHECK(s.y0 == std::trunc((200.0 - static_cast<double>(hfull)) /
+                                 2.0));
+    }
+    CHECK(found);
 }
 
 void test_scale_clamp() {
@@ -130,6 +242,7 @@ void test_columns_even_columns() {
         CHECK(b.h == 2.0 * a.h);  // wall_height scales by S (exact IEEE x2)
         CHECK(b.tx == a.tx);
         CHECK_EQ(b.tex, a.tex);
+        CHECK_EQ(b.rawh, a.rawh);  // focal distance: scale independent
     }
 }
 
@@ -145,16 +258,18 @@ void test_sprites_scale() {
         const auto& b = f2.sprites[static_cast<std::size_t>(j)];
         CHECK(b.dist == a.dist);  // world distance: scale independent
         CHECK_EQ(b.sprite, a.sprite);
+        CHECK_EQ(b.rawh, a.rawh);  // focal distance: scale independent
         CHECK(b.th == 2.0 * a.th);
         CHECK(b.s == 2.0 * a.s);
         if (j == 0) {
             CHECK(b.y0 == 2.0 * a.y0);  // weapon: exact (H - h) form
             CHECK(b.x0 == 2.0 * a.x0);  // weapon: exact (integers only)
         } else {
-            // x0 = trunc(v), v2 == 2*v1 exactly (IEEE x2 commutes with
-            // rounding): trunc(2v) is 2*trunc(v) or one more (trunc parity
-            // of the fractional part).
-            CHECK(b.x0 == 2.0 * a.x0 || b.x0 == 2.0 * a.x0 + 1.0);
+            // x0 = trunc(v*S) - 1 (centerx = viewwidth/2 - 1 bias applied
+            // after scaling) with v world-quantity: trunc(2v) is 2*trunc(v)
+            // or one more (trunc parity of the fractional part), so the
+            // doubled x0 is +1 or +2 over twice the S=1 x0.
+            CHECK(b.x0 == 2.0 * a.x0 + 1.0 || b.x0 == 2.0 * a.x0 + 2.0);
             // trunc((H - h)/2) with (H, h) both doubled: the result is the
             // exact double or one row up (the +1 is the trunc parity).
             CHECK(b.y0 == 2.0 * a.y0 || b.y0 == 2.0 * a.y0 + 1.0);
@@ -183,6 +298,8 @@ void test_columns_all_written() {
 }
 
 Register r_constants("scale_constants", test_scale_constants);
+Register r_camera("camera_original", test_camera_original);
+Register r_dda("camera_dda", test_camera_dda);
 Register r_clamp("scale_clamp", test_scale_clamp);
 Register r_columns("columns_even_columns", test_columns_even_columns);
 Register r_allwritten("columns_all_written", test_columns_all_written);
