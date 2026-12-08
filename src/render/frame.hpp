@@ -89,16 +89,40 @@ inline const std::array<double, 320>& base_ray_tangents() {
 }
 inline double ray_tangent(int i, int W) {
     const int s = W / 320;  // 1..4
-    if (s == 1)
-        return base_ray_tangents()[static_cast<std::size_t>(i)];
     const auto& tb = base_ray_tangents();
-    if ((i & 1) == 0)
-        return tb[static_cast<std::size_t>(i >> 1)];
-    const int j = i >> 1;
-    if (j + 1 < 320)
-        return 0.5 * (tb[static_cast<std::size_t>(j)] +
-                      tb[static_cast<std::size_t>(j + 1)]);
-    return tb[static_cast<std::size_t>(j)];
+    if (s == 1)
+        return tb[static_cast<std::size_t>(i)];
+    if (s == 2) {
+        // Pinned WS3 scheme (bit-identical, pre-bugfix #5): even columns
+        // exact S=1, odd columns the tangent-space midpoint.
+        if ((i & 1) == 0)
+            return tb[static_cast<std::size_t>(i >> 1)];
+        const int j = i >> 1;
+        if (j + 1 < 320)
+            return 0.5 * (tb[static_cast<std::size_t>(j)] +
+                          tb[static_cast<std::size_t>(j + 1)]);
+        return tb[static_cast<std::size_t>(j)];
+    }
+    // s in {3, 4} (P5.pre-WS7 bugfix #5): column i sits at base-pixel
+    // position i/s of the S=1 table — an integer position takes the S=1
+    // value exactly (the 1/s-th-column identity), a fractional one the
+    // tangent-space linear blend of the neighboring S=1 values (a pinhole
+    // image plane is linear in tan, so the 1/s sub-pixel steps are the
+    // exact sub-pixel ray angles). The pre-fix code indexed tb[i >> 1]
+    // for every even i (the s == 2 index), which read PAST THE END of the
+    // 320-entry table for i >= 640 at s = 3/4: the left 640 columns
+    // rendered the whole 72 deg FOV at 2x density and the rest of the
+    // frame cast garbage rays (UB: std::array out-of-bounds read).
+    const double p = static_cast<double>(i) / static_cast<double>(s);
+    const int k = static_cast<int>(std::floor(p));
+    if (k + 1 >= 320)
+        return tb[static_cast<std::size_t>(319)];  // edge clamp (as s == 2)
+    const double fr = p - static_cast<double>(k);
+    if (fr == 0.0)
+        return tb[static_cast<std::size_t>(k)];
+    return tb[static_cast<std::size_t>(k)] +
+           fr * (tb[static_cast<std::size_t>(k + 1)] -
+                 tb[static_cast<std::size_t>(k)]);
 }
 // Original vertical scale: the id 1992 heightnumerator chain.
 // raw(d) = 223232 / (d_global >> 8) with the MINDIST clamp (CalcHeight /

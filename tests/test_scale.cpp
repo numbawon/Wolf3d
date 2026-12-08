@@ -11,6 +11,7 @@
 //     bit-identical, odd columns tan-midpoints), so t, tx, tex are
 //     bit-identical and h is exactly doubled (the wall chain's output is
 //     an integer px value scaled by S: (hfull/2)*2 == 2*(hfull/2) exactly);
+//     the same identity extends to S=3/S=4 (the 1/s-th column, bugfix #5);
 //   - sprite geometry: th, s double exactly (IEEE scaling by 2); a thing's
 //     x0 = trunc(S*v) with v a world quantity lands on {2*x0, 2*x0+1} by
 //     the trunc parity, and y0/dist/sprite index scale the same way;
@@ -149,6 +150,42 @@ void test_camera_original() {
     for (int i = 0; i < 320; ++i)
         CHECK(w3d::render::ray_tangent(2 * i, 640) ==
               w3d::render::ray_tangent(i, 320));
+}
+
+// P5.pre-WS7 bugfix #5: the S=3/S=4 ray table. The pre-fix code indexed
+// the 320-entry base table with the s == 2 index (i >> 1) for every even
+// column, reading out of bounds for i >= 640 at s = 3/4 — the right part
+// of an S=3/S=4 frame cast garbage rays. Pin: the 1/s-th columns take the
+// S=1 value exactly, sub-pixel columns blend within their neighbors, and
+// the table is non-decreasing across the full width (an OOB garbage read
+// breaks monotonicity immediately).
+void test_ray_table_s3_s4() {
+    g_current = "ray_table_s3_s4";
+    const auto& tb = w3d::render::base_ray_tangents();
+    for (int i = 0; i < 320; ++i) {
+        CHECK(w3d::render::ray_tangent(3 * i, 960) ==
+              tb[static_cast<std::size_t>(i)]);
+        CHECK(w3d::render::ray_tangent(4 * i, 1280) ==
+              tb[static_cast<std::size_t>(i)]);
+        if (i + 1 < 320) {
+            const double mid = w3d::render::ray_tangent(4 * i + 2, 1280);
+            CHECK(mid >= tb[static_cast<std::size_t>(i)]);
+            CHECK(mid <= tb[static_cast<std::size_t>(i + 1)]);
+        }
+    }
+    // Edge columns clamp to the S=1 edge tangent (as the s == 2 code did).
+    CHECK(w3d::render::ray_tangent(959, 960) ==
+          tb[static_cast<std::size_t>(319)]);
+    CHECK(w3d::render::ray_tangent(1279, 1280) ==
+          tb[static_cast<std::size_t>(319)]);
+    for (int W : {960, 1280}) {
+        double prev = w3d::render::ray_tangent(0, W);
+        for (int i = 1; i < W; ++i) {
+            const double v = w3d::render::ray_tangent(i, W);
+            CHECK(v >= prev);
+            prev = v;
+        }
+    }
 }
 
 // Focal-origin DDA (bugfix #3): rays are cast from the focal point
@@ -297,11 +334,62 @@ void test_columns_all_written() {
     }
 }
 
+void test_columns_s3_s4_identity() {
+    g_current = "columns_s3_s4_identity";
+    // End-to-end pin for bugfix #5: the 1/s-th internal column of an
+    // S=3/S=4 frame casts bit-identical rays to the S=1 column (same DDA
+    // inputs -> same t/tx/tex) and its wall height is the exact IEEE
+    // multiple of the S=1 half-height. The pre-fix build failed this at
+    // i >= 214 (S=3) / i >= 160 (S=4): columns 640+ of the wide frame
+    // used out-of-bounds tangents.
+    //
+    // rawh (and, across an 8-raw bin boundary, h) follow the ORIGINAL
+    // per-column wide-post rule (bugfix #4b): each rendered column is
+    // either its own chain value or a copy of the previous rendered
+    // column's value — and the post chain runs at the frame's native
+    // density, so at S>1 a copy can come from a column whose ray has no
+    // S=1 counterpart (the S=1 chain's copy decision can differ). The
+    // disjunction below pins exactly that rule; the ray identity (t/tx/
+    // tex, strict) is what the tangent fix guarantees.
+    const Simulation sim = make_sim();
+    const Frame f1 = build(sim, 1);
+    const Frame f3 = build(sim, 3);
+    const Frame f4 = build(sim, 4);
+    for (int i = 0; i < w3d::render::kColumns; ++i) {
+        const auto& a = f1.columns[static_cast<std::size_t>(i)];
+        const auto& b = f3.columns[static_cast<std::size_t>(3 * i)];
+        CHECK(b.t == a.t);
+        CHECK(b.h == 3.0 * a.h);  // integer px * 3: exact IEEE
+        CHECK(b.tx == a.tx);
+        CHECK_EQ(b.tex, a.tex);
+        if (i == 0)
+            CHECK_EQ(b.rawh, a.rawh);  // no predecessor column: own chain
+        else
+            CHECK(b.rawh == a.rawh ||
+                  b.rawh ==
+                      f3.columns[static_cast<std::size_t>(3 * i - 1)].rawh);
+        const auto& c = f4.columns[static_cast<std::size_t>(4 * i)];
+        CHECK(c.t == a.t);
+        CHECK(c.h == 4.0 * a.h);  // integer px * 4: exact IEEE
+        CHECK(c.tx == a.tx);
+        CHECK_EQ(c.tex, a.tex);
+        if (i == 0)
+            CHECK_EQ(c.rawh, a.rawh);  // no predecessor column: own chain
+        else
+            CHECK(c.rawh == a.rawh ||
+                  c.rawh ==
+                      f4.columns[static_cast<std::size_t>(4 * i - 1)].rawh);
+    }
+}
+
 Register r_constants("scale_constants", test_scale_constants);
 Register r_camera("camera_original", test_camera_original);
 Register r_dda("camera_dda", test_camera_dda);
 Register r_clamp("scale_clamp", test_scale_clamp);
 Register r_columns("columns_even_columns", test_columns_even_columns);
+Register r_s3s4_table("ray_table_s3_s4", test_ray_table_s3_s4);
+Register r_s3s4_columns("columns_s3_s4_identity",
+                        test_columns_s3_s4_identity);
 Register r_allwritten("columns_all_written", test_columns_all_written);
 Register r_sprites("sprites_scale", test_sprites_scale);
 
