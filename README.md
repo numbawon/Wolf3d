@@ -72,8 +72,9 @@ to play *Spear of Destiny* (reads the `m1/` subdirectory).
 |---|---|
 | Move forward / back | `Up`/`W`/`Z` , `Down`/`S` |
 | Turn left / right | `Left`/`A` , `Right`/`E` |
-| Strafe left / right | `Q` / `D` |
-| Shoot | `F`, `Ctrl`, or left mouse button |
+| Strafe left / right | `Q` / `D` — holding one moves sideways and suppresses turning (the 1992 strafe-button semantics: no simultaneous turn + strafe) |
+| Run (doubles move speed, 1992 `bt_run`) | hold `Ctrl` |
+| Shoot | `F` or left mouse button |
 | Activate (doors, switches, …) | `Space` |
 | Pause (scene mode) / quit (harness mode) | `Esc` |
 | Cycle windowed → borderless → exclusive fullscreen | `F11` |
@@ -132,12 +133,12 @@ Seven suites, run directly or via `ctest` from `.build\cmake\`:
 | `w3d_audio_tests` | OPL2 chip + IMF sequencer + resampler/positional mixer |
 | `w3d_scene_tests` | UI scene state machine + menu model (title → episode → intro → game → pause → options) |
 | `w3d_config_tests` | config JSON: strict parse, tolerant mapping, round-trip, file I/O, CLI precedence |
-| `w3d_scale_tests` | internal-resolution scale math (even-column identity, sprite scaling, every column written at each scale) |
+| `w3d_scale_tests` | internal-resolution scale math (1/S-th-column ray identity at every scale, sprite scaling, every column written at each scale) |
 | `w3d_window_tests` | F11 fullscreen cycle against the real display (skips when headless) |
 
-At the time of writing (Phase 5, WS6 + pre-WS7 bugfix) the suites total
-**5 716 checks**, all green. The suites grow as phases land; every phase
-keeps the previous suites green.
+At the time of writing (Phase 5, WS6 + pre-WS7 camera/movement fidelity)
+the suites total **13 183 checks**, all green. The suites grow as phases
+land; every phase keeps the previous suites green.
 
 ## Tools
 

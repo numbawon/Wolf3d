@@ -220,6 +220,84 @@ Status: IN PROGRESS on branch phase-5-ui-hud.
   is see-through, the floating side-frame strips are gone, the guard
   is intact, no lensing; a fixed-pose re-capture is byte-identical
   (deterministic). All 7 suites green (6387 checks).
+- P5.pre-WS7 (2026-12-07/08): 1992 movement model — the sim's
+  continuous-radian movement was replaced with the original id integer-
+  angle fixed-point mechanics, re-derived from the 1992 source + binary
+  (constants in sim.hpp, all verified against WOLF3D.EXE): angles are
+  integers in FINEANGLES (10/deg, 640/rev); per-tick turn is an integer
+  idiv — 51 ticks of turn give 51*35/20 = 89.25 -> 89, so a 1/4-turn
+  from 0 quantizes to 89 deg and NEVER lands on 90 (the +0.0014/tick
+  eastward drift at 89 deg is real, not an artifact); speeds are 16.16
+  fixed-point (kBaseMove 35 / kRunMove 70 movement scale, kMoveScale
+  150, kBackMoveScale 100, kControlClamp 100, kMaxSpeed 0xAFFF): walk
+  5249/tick, run 10499/tick, back 3499/tick; the trig tables are the
+  original sintable (fixed_by_frac lookup, kAngleScale 20); player box
+  kPlayerSize 0x5800, kMinActorDist 0x10000. Mechanics: Ctrl HELD = run
+  (1992 bt_run doubles the movement scale — Ctrl no longer shoots; F /
+  mouse button 1 do); q/d strafe suppresses turn while held (the 1992
+  strafe-button semantics — no simultaneous turn + strafe); blocked
+  moves run the original ClipMove axis retries (x-only then y-only):
+  holding forward against a closed door's soft-solid SLIDES the box
+  along the door boundary — this is 1992 behavior, and it is why the
+  E1M1 walk choreography releases forward during door waits (a slide
+  past the door's 1-cell-wide crossing window makes the door
+  impassable). Evidence: golden family in tests/test_sim.cpp
+  (1992_trig_tables, 1992_turn, 1992_speeds, 1992_soft_solids,
+  1992_axis_slide); E1M1 full walk validated on the new model
+  (choreography scratch mv_walk5.txt; all 7 boundary poses verified:
+  T=258/330/380/426/444/512/600 — door 1 stop x~31.422, turn 89 deg,
+  door 2 stop y~51.573, run stop at the far door y~39.555, strafe-
+  recenter 3 ticks at 441..443 (the 89-deg drift puts the 0.6875-wide
+  box at x~34.78 by T=426, outside the single-cell door row at y=38 —
+  only cell x=34 fits), through the far door into the big hall by
+  T=600); 2x run speed confirmed (mv_walk10 T=10 x=30.30 vs mv_run
+  T=10 x=31.10). All 7 suites green.
+- BUGFIX (pre-WS7, 2026-12-08, #5): S=3/S=4 internal resolution was
+  rendering garbage in the right part of the frame — found while
+  re-capturing the S=4 shot matrix after the movement rewrite: the
+  S=4 corridor/hall shots showed the far door at 25% width (center of
+  the LEFT HALF) and a huge near-wall brick close-up filling the right
+  third. Root cause: the 12/7 camera rewrite (94b2a52) replaced the
+  scale-correct WS3 per-column shift (kFov*((2i-W)/W), correct for
+  every W) with the pixelangle-based ray_tangent(i, W); its S>1 branch
+  indexed the 320-entry base table with tb[i >> 1] — the s == 2 index —
+  for EVERY even column, reading past the end of the std::array for
+  i >= 640 at s = 3/4 (UB). Effect: the left 640 columns rendered the
+  whole 72 deg FOV at 2x density and the rest cast garbage rays. S=1
+  (the s == 1 branch) and S=2 (i < 640) were unaffected — the S=1
+  fidelity baseline and the pinned S=2 even-column identity stayed
+  green, and the #3 evidence line "S=4 = clean 4x" (12/6) was made
+  against the pre-94b2a52 ray code, so the regression shipped with the
+  camera fix. Why no test caught it: the scale suite pinned ray
+  geometry for S=2 only; columns_all_written checks h > 0, which any
+  wall hit satisfies — even a garbage one. Fix (frame.hpp): s == 1 /
+  s == 2 stay bit-identical (the pinned WS3 scheme); s in {3, 4}:
+  column i sits at base-pixel position i/s — integer positions take the
+  S=1 value exactly (the 1/s-th-column identity), fractional positions
+  the tangent-space linear blend of the neighboring S=1 values (a
+  pinhole image plane is linear in tan, so the 1/s sub-pixel steps are
+  the exact sub-pixel ray angles; the blend reduces to the pinned s == 2
+  midpoint scheme); the edge columns clamp as s == 2. New tests:
+  ray_table_s3_s4 (1/s-th-column identity for all 320 at S=3 and S=4,
+  midpoints within their neighbors, edge clamp, and the tangent table
+  NON-DECREASING across the full width — an OOB garbage read breaks
+  monotonicity immediately) + columns_s3_s4_identity (end-to-end:
+  t/tx/tex bit-identical at every 1/s-th column, h the exact IEEE
+  multiple; rawh follows the original per-column wide-post rule — own
+  chain value or the previous column's — because the post chain runs at
+  the frame's native density, so a copy can come from a column with no
+  S=1 counterpart). w3d_scale_tests 5185 -> 11903 checks. Evidence:
+  S=4 matrix re-captured (scratch shots_mvmov): corridor T=375 + hall
+  T=545 clean — far-door center S4 x=654.5 vs 4x S1 654.0, door top
+  S4 y=395 vs 4x 392, hall far-wall teal row height EXACTLY 4x
+  (108 = 4*27 px, center y 395 vs 394); window shots (850x588,
+  nearest blit) letterboxed correctly (bars 27/29) and crisp; poses
+  bit-identical across scales. NOTE: the N1X transient partial-frame
+  readback hit the T=375 S=4 capture repeatedly (black top bands of
+  80/800/170/240 rows across attempts; the identical pose alternates
+  clean/banded run-to-run — driver transient, matches the 2026-11-17
+  note), so the evidence frames were re-captured with a programmatic
+  band check until clean. All 7 suites green (13183 checks).
 - NEXT: WS7 — HUD: face/counters/keys/level name/message line drawn
   on-frame (scaled by res_scale); sim event queue feeding messages.
 Decisions confirmed by user 2026-11-14: 1, 4, 5 as
