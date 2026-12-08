@@ -296,16 +296,19 @@ static void test_door_open_close() {
     // walk through into room B
     walk_to_cell_x(sim, 11, 400);
     CHECK(static_cast<int>(std::floor(sim.x())) >= 11);
-    // turn around (64 ticks x 0.05 rad = 3.2 > pi)
+    CHECK_EQ(sim.x(), 11.0264434814453125);  // 722629/65536, exact 16.16
+    // 112 ticks right = exactly 196 degrees (no remainder): facing WSW
     SimInput tr;
     tr.turn_right = true;
-    tick_n(sim, 64, tr);
+    tick_n(sim, 112, tr);
+    CHECK_EQ(sim.angle(), 164);
     CHECK(sim.dx() < 0.0);
     // back away from the door (a closing door refuses to shut on the
-    // player); stop in cell 11, safely past the 0.25 close guard
+    // player); stop safely past the 0.25 close guard (px - 11 = 0.745)
     SimInput back;
     back.backward = true;
     tick_n(sim, 14, back);
+    CHECK_EQ(sim.x(), 11.7450714111328125);  // 769725/65536
     CHECK(sim.x() > 11.5 && sim.x() < 12.0);
     // close: activate from the far side
     SimInput act;
@@ -589,14 +592,19 @@ static void test_input_keymap() {
     CHECK_EQ(movement_key_mask("e"), kRight);
     CHECK_EQ(movement_key_mask("q"), kStrafeL);
     CHECK_EQ(movement_key_mask("d"), kStrafeR);
+    // Ctrl is a held run key (1992 bt_run), not a one-shot event.
+    CHECK_EQ(movement_key_mask("control"), kRun);
+    CHECK_EQ(movement_key_mask("ctrl"), kRun);
+    CHECK_EQ(movement_key_mask("left ctrl"), kRun);
+    CHECK_EQ(movement_key_mask("right ctrl"), kRun);
     CHECK_EQ(movement_key_mask("space"), 0);
     CHECK_EQ(movement_key_mask("Escape"), 0);
     CHECK_EQ(movement_key_mask("m"), 0);
-    // One-shot events.
+    // One-shot events (Ctrl no longer fires).
     CHECK_EQ(one_shot_event("f"), 1);
-    CHECK_EQ(one_shot_event("Control"), 1);
-    CHECK_EQ(one_shot_event("left ctrl"), 1);
-    CHECK_EQ(one_shot_event("right ctrl"), 1);
+    CHECK_EQ(one_shot_event("Control"), 0);
+    CHECK_EQ(one_shot_event("left ctrl"), 0);
+    CHECK_EQ(one_shot_event("right ctrl"), 0);
     CHECK_EQ(one_shot_event("space"), 2);
     CHECK_EQ(one_shot_event("up"), 0);
     // Exact names as reported by SDL3 3.4.20 (capitalized).
@@ -611,9 +619,11 @@ static void test_input_keymap() {
     CHECK_EQ(movement_key_mask("Q"), kStrafeL);
     CHECK_EQ(movement_key_mask("Z"), kFwd);
     CHECK_EQ(movement_key_mask("E"), kRight);
+    CHECK_EQ(movement_key_mask("Left Ctrl"), kRun);
+    CHECK_EQ(movement_key_mask("Right Ctrl"), kRun);
     CHECK_EQ(one_shot_event("F"), 1);
-    CHECK_EQ(one_shot_event("Left Ctrl"), 1);
-    CHECK_EQ(one_shot_event("Right Ctrl"), 1);
+    CHECK_EQ(one_shot_event("Left Ctrl"), 0);
+    CHECK_EQ(one_shot_event("Right Ctrl"), 0);
     CHECK_EQ(one_shot_event("Space"), 2);
 }
 
@@ -650,31 +660,237 @@ static void test_input_live() {
     in.shoot();
     CHECK(in.take().shoot);
     CHECK(!in.take().shoot);
-    // Mouse: accumulated relative x, half-pixel threshold, sign decides.
+    // Mouse: this tick's sensitivity-scaled relative x is truncated to an
+    // int16 and becomes SimInput.mouse_turn (the 1992 controlx
+    // contribution); the key turn bits stay on independent channels.
     in.on_mouse(3.0);
     s = in.take();
-    CHECK(s.turn_right);
+    CHECK_EQ(s.mouse_turn, 3);
     CHECK(!s.turn_left);
+    CHECK(!s.turn_right);
     in.on_mouse(-2.0);
     s = in.take();
-    CHECK(s.turn_left);
-    CHECK(!s.turn_right);
+    CHECK_EQ(s.mouse_turn, -2);
     in.on_mouse(0.2);
     s = in.take();
-    CHECK(!s.turn_left);
-    CHECK(!s.turn_right);
+    CHECK_EQ(s.mouse_turn, 0);  // sub-pixel truncates to zero
     in.on_mouse(1.0);
     in.on_mouse(-1.0);
     s = in.take();
-    CHECK(!s.turn_left);
-    CHECK(!s.turn_right);
-    // Mouse and key both turn left: OR.
+    CHECK_EQ(s.mouse_turn, 0);  // accumulated back to zero
+    // Sensitivity scales the accumulation (WS4 control).
+    in.set_sensitivity(0.5);
+    in.on_mouse(4.0);
+    s = in.take();
+    CHECK_EQ(s.mouse_turn, 2);
+    in.set_sensitivity(1.0);
+    // Key and mouse are separate channels (the sim combines + clamps).
     in.on_key("a", true);
     in.on_mouse(-5.0);
     s = in.take();
     CHECK(s.turn_left);
-    CHECK(!s.turn_right);
+    CHECK_EQ(s.mouse_turn, -5);
     in.on_key("a", false);
+}
+
+// ------------------------------- 1992 movement goldens (pre-WS7 rewrite)
+//
+// Exact 16.16 fixed-point values pinned to WOLF3D.EXE's integer-angle sim
+// (BuildTables / FixedByFrac / Thrust / ClipMove / TryMove; see
+// src/game/sim.cpp for the source/binary references). Displacements are
+// per tick at walk speed (BASEMOVE * MOVESCALE = 5250).
+//
+// The 90-degree corner: the table entry is 65535 (the float32 BuildTables
+// angle never reaches PI/2), so a 90-degree walk tick moves exactly 5249
+// subunits, not 5250 — the value a naive 65536 table would produce.
+
+// Wide-open room, spawn at (4,12) facing east (angle 0).
+w3d::Map open_room() {
+    auto m = make_map();
+    open_rect(m, 3, 8, 21, 16);
+    put_start(m, 4, 12);
+    return m;
+}
+
+// Turn to an exact integer angle via the mouse channel: the sim clamps
+// |controlx| to 100, so |mouse_turn| = 100 turns exactly 5 degrees per
+// tick (100/ANGLESCALE) with zero remainder.
+void turn_to_angle(Simulation& sim, int angle) {
+    const int left = angle <= 180 ? angle : angle - 360;  // <= 0 = right
+    SimInput in;
+    in.mouse_turn = left < 0 ? 100 : -100;
+    for (int t = 0; t < (left < 0 ? -left : left) / 5; ++t)
+        sim.tick(in);
+}
+
+static void test_1992_trig_tables() {
+    g_current = "1992_trig_tables";
+    struct TCase {
+        int angle;
+        double ex, ey;
+    };
+    const TCase cs[] = {
+        // angle, x, y after one walk tick from (4.5, 12.5)
+        {0, 4.5800933837890625, 12.5},            // cost[0]=65535, sin[0]=0
+        {30, 4.569366455078125, 12.4599609375},   // sin[30]=32767
+        {45, 4.556640625, 12.443359375},          // sin[45]=46340
+        {60, 4.5400390625, 12.430633544921875},   // sin[60]=56755
+        {90, 4.5, 12.419906616210938},            // sin[90]=65535 (corner)
+        {135, 4.443359375, 12.443359375},         // negative-quadrant alias
+        {180, 4.4199066162109375, 12.5},          // cost[180]=-65535
+        {225, 4.443359375, 12.556640625},
+        {270, 4.5, 12.580093383789062},           // cost[270]=0
+        {315, 4.556640625, 12.556640625},
+    };
+    for (const auto& c : cs) {
+        Simulation sim(Level::from_map(open_room()));
+        turn_to_angle(sim, c.angle);
+        CHECK_EQ(sim.angle(), c.angle);
+        CHECK_EQ(sim.angle_frac(), 0);
+        SimInput fwd;
+        fwd.forward = true;
+        sim.tick(fwd);
+        CHECK_EQ(sim.x(), c.ex);
+        CHECK_EQ(sim.y(), c.ey);
+    }
+}
+
+static void test_1992_turn() {
+    g_current = "1992_turn";
+    Simulation sim(Level::from_map(open_room()));
+    SimInput r;
+    r.turn_right = true;
+    SimInput l;
+    l.turn_left = true;
+    tick_n(sim, 20, r);
+    CHECK_EQ(sim.angle(), 325);   // 20 ticks = 700 frac units = 35 degrees
+    CHECK_EQ(sim.angle_frac(), 0);
+    tick_n(sim, 20, l);
+    CHECK_EQ(sim.angle(), 0);     // back to spawn facing
+    tick_n(sim, 26, r);
+    CHECK_EQ(sim.angle(), 315);
+    CHECK_EQ(sim.angle_frac(), 10);  // 26*35 = 910 = 45*20 + 10
+    // wrap across zero (idiv truncation keeps the remainder signed)
+    Simulation sim2(Level::from_map(open_room()));
+    tick_n(sim2, 2, r);
+    CHECK_EQ(sim2.angle(), 357);   // 2*35 = 70 = 3*20 + 10
+    CHECK_EQ(sim2.angle_frac(), 10);
+    // strafe XOR rotate: holding a strafe key suppresses turning
+    Simulation sim3(Level::from_map(open_room()));
+    SimInput both;
+    both.turn_right = true;
+    both.strafe_right = true;
+    tick_n(sim3, 20, both);
+    CHECK_EQ(sim3.angle(), 0);              // no turn while strafing
+    CHECK_EQ(sim3.x(), 4.5);                // xmove = 0 at angle 270
+    CHECK_EQ(sim3.y(), 12.5 + 104980.0 / 65536.0);  // 20 * 5249 south
+}
+
+static void test_1992_speeds() {
+    g_current = "1992_speeds";
+    SimInput fwd;
+    fwd.forward = true;
+    // walk: 35*150 = 5250 -> 5249 subunits/tick east
+    Simulation sim(Level::from_map(open_room()));
+    tick_n(sim, 10, fwd);
+    CHECK_EQ(sim.x(), 5.300933837890625);   // 347402/65536
+    CHECK_EQ(sim.y(), 12.5);
+    // run (Ctrl): 70*150 = 10500 -> 10499/tick
+    Simulation simr(Level::from_map(open_room()));
+    SimInput run;
+    run.forward = true;
+    run.run = true;
+    tick_n(simr, 10, run);
+    CHECK_EQ(simr.x(), 6.102020263671875);  // 399902/65536
+    // backward: 35*100 = 3500 -> 3499/tick (BACKMOVESCALE < MOVESCALE)
+    Simulation simb(Level::from_map(open_room()));
+    SimInput back;
+    back.backward = true;
+    tick_n(simb, 10, back);
+    CHECK_EQ(simb.x(), 3.966094970703125);  // 259922/65536
+    CHECK_EQ(simb.y(), 12.5);
+    // strafe right facing east: pure +y at walk speed
+    Simulation sims(Level::from_map(open_room()));
+    SimInput sr;
+    sr.strafe_right = true;
+    tick_n(sims, 10, sr);
+    CHECK_EQ(sims.x(), 4.5);
+    CHECK_EQ(sims.y(), 13.300933837890625); // 871690/65536
+    // diagonal: 26 ticks right (315 degrees), then 10 forward
+    Simulation simd(Level::from_map(open_room()));
+    SimInput tr;
+    tr.turn_right = true;
+    tick_n(simd, 26, tr);
+    tick_n(simd, 10, fwd);
+    CHECK_EQ(simd.x(), 5.06640625);         // 332032/65536, 10 * 3712
+    CHECK_EQ(simd.y(), 13.06640625);        // 856320/65536, 10 * 3712
+}
+
+static void test_1992_soft_solids() {
+    g_current = "1992_soft_solids";
+    SimInput fwd;
+    fwd.forward = true;
+    // hard solid (the +PLAYERSIZE box): corridor x 4..6, wall at x=7
+    {
+        auto m = make_map();
+        open_rect(m, 4, 10, 6, 14);
+        put_start(m, 4, 12);
+        Simulation sim(Level::from_map(m));
+        tick_n(sim, 400, fwd);
+        CHECK_EQ(sim.x(), 6.582427978515625);  // box edge hits 7.0
+        CHECK_EQ(sim.y(), 12.5);
+        const double x0 = sim.x();
+        tick_n(sim, 5, fwd);
+        CHECK_EQ(sim.x(), x0);  // stable, not stuck in the wall
+    }
+    // closed door (soft solid, MINACTORDIST on both axes): door at (10,12)
+    {
+        auto m = make_map();
+        open_rect(m, 4, 10, 12, 14);
+        put0(m, 10, 12, 90);
+        put_start(m, 4, 12);
+        Simulation sim(Level::from_map(m));
+        tick_n(sim, 100, fwd);
+        CHECK_EQ(sim.x(), 9.465789794921875);  // 620350/65536
+        CHECK(sim.level().is_blocking(10, 12));  // still closed
+    }
+    // living guard (soft solid): guard at (7,12)
+    {
+        auto m = make_map();
+        open_rect(m, 4, 10, 12, 14);
+        put(m, 7, 12, 108);
+        put_start(m, 4, 12);
+        Simulation sim(Level::from_map(m));
+        tick_n(sim, 100, fwd);
+        CHECK_EQ(sim.x(), 6.4222412109375);  // 420888/65536
+        CHECK_EQ(sim.alive_enemies(), 1);    // not killed, not passed
+    }
+}
+
+static void test_1992_axis_slide() {
+    g_current = "1992_axis_slide";
+    // Corridor x 4..6, y 10..14; diagonal at 315 degrees: ClipMove tries
+    // x+y, then x, then y — the player slides along both walls.
+    auto m = make_map();
+    open_rect(m, 4, 10, 6, 14);
+    put_start(m, 4, 12);
+    Simulation sim(Level::from_map(m));
+    SimInput tr;
+    tr.turn_right = true;
+    tick_n(sim, 26, tr);
+    CHECK_EQ(sim.angle(), 315);
+    SimInput fwd;
+    fwd.forward = true;
+    int pushes = 0;
+    for (int t = 0; t < 40; ++t) {
+        sim.tick(fwd);
+        for (const auto& e : sim.events())
+            if (e.type == Simulation::Event::SfxPushwall)
+                ++pushes;
+    }
+    CHECK_EQ(sim.x(), 6.65234375);   // 435968/65536, 38 moves along x
+    CHECK_EQ(sim.y(), 14.65234375);  // 960256/65536, 38 moves along y
+    CHECK_EQ(pushes, 2);             // ticks 39-40: both axes fully blocked
 }
 
 // ----------------------------------------------------------- acceptance
@@ -749,6 +965,11 @@ static Register r_level("level_build_synthetic", test_level_build_synthetic);
 static Register r_door("door_open_close", test_door_open_close);
 static Register r_locked("locked_door", test_locked_door);
 static Register r_collect("collect_pickups", test_collect_pickups);
+static Register r_trig1992("1992_trig_tables", test_1992_trig_tables);
+static Register r_turn1992("1992_turn", test_1992_turn);
+static Register r_speeds1992("1992_speeds", test_1992_speeds);
+static Register r_soft1992("1992_soft_solids", test_1992_soft_solids);
+static Register r_slide1992("1992_axis_slide", test_1992_axis_slide);
 static void test_input_gamepad() {
     g_current = "input_gamepad";
     using namespace w3d::game::gamepad;

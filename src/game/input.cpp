@@ -31,12 +31,15 @@ std::uint8_t movement_key_mask(const char* key) {
         return kStrafeL;
     if (k == "d")
         return kStrafeR;
+    if (k == "control" || k == "ctrl" || k == "left ctrl" ||
+        k == "right ctrl")
+        return kRun;  // 1992 bt_run: held Ctrl doubles the move scale
     return 0;
 }
 
 int one_shot_event(const char* key) {
     const std::string k = lower(key);
-    if (k == "f" || k == "control" || k == "left ctrl" || k == "right ctrl")
+    if (k == "f")
         return 1;
     if (k == "space" || k == " ")
         return 2;
@@ -144,11 +147,10 @@ SimInput LiveInput::take() {
     in.turn_right = held & kRight;
     in.strafe_left = held & kStrafeL;
     in.strafe_right = held & kStrafeR;
-    // Net mouse motion above half a pixel turns this tick.
-    if (dx_ < -0.5)
-        in.turn_left = true;
-    else if (dx_ > 0.5)
-        in.turn_right = true;
+    in.run = held & kRun;
+    // Mouse: the accumulated (sensitivity-scaled) relative x of this tick
+    // is the 1992 controlx contribution, truncated to an int (C cast).
+    in.mouse_turn = static_cast<std::int16_t>(dx_);
     dx_ = 0.0;
     in.shoot = shoot_;
     in.activate = activate_;

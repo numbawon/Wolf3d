@@ -1,11 +1,17 @@
 // w3d game/input.hpp — live input state, shared by the app and the tests (M5).
 //
-// Reference keymap (pinned in Phase 3 against the reference engine):
-// move/turn: ArrowUp or w/z (forward), ArrowDown or s (backward),
-// ArrowLeft or a, ArrowRight or e; strafe: q (left), d (right).
-// One-shot (key-down events only): f or Control = shoot, space = activate.
-// Relative mouse: accumulated x motion turns the player (sign per tick);
-// while captured, mouse button 1 fires (original behavior).
+// Keymap (1992 base + the accepted modernizations):
+// move: ArrowUp or w/z (forward), ArrowDown or s (backward);
+// turn: ArrowLeft or a, ArrowRight or e (1992 arrows turn);
+// strafe: q (left), d (right) — dedicated keys, the superset of the
+// 1992 Shift-strafe (q/d held suppress turning, as the 1992 strafe
+// button does); run: Ctrl held (1992 bt_run) doubles the move scale;
+// one-shot (key-down events only): f = shoot, space = activate.
+// Relative mouse: accumulated x motion feeds SimInput.mouse_turn
+// (the 1992 controlx contribution; sign = turn direction); while
+// captured, mouse button 1 fires (original behavior).
+// Gamepad: no run/strafe (standard digital mapping has no equivalent;
+// documented in README).
 // Key names are matched case-insensitively: SDL3 3.4.x reports them
 // capitalized ("Up", "W", "Left Ctrl"); SDL2/X11 report "up"/"ArrowUp".
 #pragma once
@@ -18,7 +24,7 @@ namespace w3d::game {
 
 // Bitmask of held movement keys (one bit per SimInput movement field).
 inline constexpr std::uint8_t kFwd = 1, kBwd = 2, kLeft = 4, kRight = 8,
-                              kStrafeL = 16, kStrafeR = 32;
+                              kStrafeL = 16, kStrafeR = 32, kRun = 64;
 
 // WS6: gamepad (standard mapping, digitalized). The app translates
 // SDL3 gamepad events into the calls below; the button/axis codes

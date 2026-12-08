@@ -1,4 +1,5 @@
-// w3d game/sim.cpp — headless simulation (reference update loop port).
+// w3d game/sim.cpp — headless simulation (1992 integer-angle movement
+// model, reference port for doors/pushwalls/shooting).
 #include "game/sim.hpp"
 
 #include <algorithm>
@@ -7,12 +8,97 @@
 
 namespace w3d::game {
 
+namespace {
+
+// 1992 FixedByFrac (idsrc/WL_DRAW.C, byte-verified at WOLF3D.EXE 0xEBCF):
+// multiply a 16.16 two's-complement value a by a 16-bit fraction b
+// (passed sign-magnitude in 32 bits: bit 31 sign, low 16 bits magnitude).
+// result = (|a| * b_low) >> 16, sign = (b negative) XOR (a negative).
+// The /65536 is implicit in the 16x16 multiply keeping the high word.
+std::int32_t fixed_by_frac(std::int32_t a, std::int32_t b) {
+    const std::uint32_t mag = (a < 0) ? static_cast<std::uint32_t>(-a)
+                                      : static_cast<std::uint32_t>(a);
+    const std::uint32_t frac = static_cast<std::uint32_t>(b) & 0xFFFFu;
+    std::int32_t r = static_cast<std::int32_t>((mag * frac) >> 16);
+    if ((b < 0) != (a < 0))
+        r = -r;
+    return r;
+}
+
+// 1992 door-close guard (reference door logic, frozen): a closing door
+// refuses to shut on the player within this distance of the cell edge.
+constexpr double kDoorCloseGuard = 0.25;
+
+}  // namespace
+
+// ---- 1992 trig tables ----
+
+Simulation::TrigTables::TrigTables() {
+    // BuildTables (idsrc/WL_MAIN.C): float angle = 0;
+    // anglestep = PI/2/ANGLEQUAD (ANGLEQUAD = 90); for i = 0..90:
+    //   value = GLOBAL1 * sin(angle)   // GLOBAL1 = (1l<<16), fixed = long
+    //   sintable[i] = sintable[180-i] = value
+    //   sintable[360-i] = sintable[180+i] = value | 0x80000000l
+    //   angle += anglestep
+    // The 1992 PI macro is 3.141592657 (not full precision); its f32
+    // truncation of PI/2/90 is 0x3C8EFA35 — identical to the full-
+    // precision value, so the tables are the same either way. sin() is
+    // double (float arg promoted by the C ABI) and 65536 is a power of
+    // two (exact in double), so the only sensitivity is the float32
+    // angle accumulation; every entry is >= 1e-9 from an integer
+    // boundary (i = 0 is exactly 0), so any IEEE double sin produces
+    // this table. The float32 angle never lands exactly on PI/2, so the
+    // 90-degree entry truncates to 65535 (bit 31 clear; the high-word
+    // drop in FixedByFrac is inert for every entry).
+    const float anglestep = static_cast<float>(3.14159265358979323846 / 2.0 /
+                                              90.0);
+    float angle = 0.0f;
+    for (int i = 0; i <= 90; ++i) {
+        const std::int32_t value = static_cast<std::int32_t>(
+            65536.0 * std::sin(static_cast<double>(angle)));
+        if (i == 0) {
+            sin[0] = 0;
+            sin[180] = 0;  // the signed-zero alias (450-entry [360]) is unused
+        } else {
+            sin[i] = value;
+            sin[180 - i] = value;
+            sin[kAngleStep - i] = value | 0x80000000;
+            sin[180 + i] = value | 0x80000000;
+        }
+        angle += anglestep;
+    }
+}
+
+double Simulation::dx() const {
+    return std::cos(angle_ * 3.14159265358979323846 / 180.0);
+}
+
+double Simulation::dy() const {
+    return -std::sin(angle_ * 3.14159265358979323846 / 180.0);
+}
+
 Simulation::Simulation(Level level)
-    : level_(std::move(level)),
-      px_(level_.px),
-      py_(level_.py),
-      pdx_(level_.pdx),
-      pdy_(level_.pdy) {}
+    : level_(std::move(level)) {
+    px_ = static_cast<std::int32_t>(
+        std::llround(level_.px * static_cast<double>(kTileGlobal)));
+    py_ = static_cast<std::int32_t>(
+        std::llround(level_.py * static_cast<double>(kTileGlobal)));
+    // Spawn facing (level.pdx/pdy are exact cardinals) -> 1992 angle.
+    // Direction at angle a is (cos a, -sin a).
+    int deg = static_cast<int>(
+        std::llround(std::atan2(-level_.pdy, level_.pdx) * 180.0 /
+                     3.14159265358979323846));
+    angle_ = deg % kAngleStep;
+    if (angle_ < 0)
+        angle_ += kAngleStep;
+    for (std::uint16_t y = 0; y < w3d::kMapSide; ++y)
+        for (std::uint16_t x = 0; x < w3d::kMapSide; ++x) {
+            const auto idx = static_cast<std::size_t>(y) * w3d::kMapSide + x;
+            const std::uint16_t m0 = level_.cell0(x, y);
+            if (90 <= m0 && m0 <= 101)
+                door_cell_[idx] = true;
+        }
+}
 
 // Emit one discrete event for the app to handle (audio, messages, rumble).
 void Simulation::emit(Event::Type type, int sfxIndex, double wx, double wy) {
@@ -92,59 +178,210 @@ void Simulation::update_wall_timers() {
 }
 
 // ------------------------------------------------------------- player
+// (1992 ControlMovement / Thrust / ClipMove / TryMove)
 
-void Simulation::turn(double alpha) {
-    const double ndx = pdx_ * std::cos(alpha) - pdy_ * std::sin(alpha);
-    pdy_ = pdx_ * std::sin(alpha) + pdy_ * std::cos(alpha);
-    pdx_ = ndx;
+// ControlMovement (WOLF3D.EXE 0x12063, binary-decoded; PollControls from
+// the 1992 id source). Order: build controlx/controly (keyboard scale
+// 35/70, mouse contribution, clamp ±100); strafe mode XOR rotate mode
+// (the 1992 strafe button switches the direction keys' role — our q/d
+// keys are the dedicated equivalent, so held strafe keys suppress
+// turning exactly like the original); then forward (angle, M*150) or
+// backward (angle+180, M*100).
+void Simulation::control_movement(const SimInput& in) {
+    const int m = in.run ? kRunMove : kBaseMove;
+    int controly = 0;
+    if (in.forward)
+        controly -= m;
+    if (in.backward)
+        controly += m;
+    if (controly > kControlClamp)
+        controly = kControlClamp;
+    if (controly < -kControlClamp)
+        controly = -kControlClamp;
+
+    if (in.strafe_left || in.strafe_right) {
+        // Strafe mode (1992: strafe button held): the direction input is
+        // the strafe key (right -> angle-90, left -> angle+90), speed =
+        // |controlx| * MOVESCALE; turning is suppressed (original
+        // semantics: no simultaneous turn + strafe).
+        int controlx = 0;
+        if (in.strafe_right)
+            controlx += m;
+        if (in.strafe_left)
+            controlx -= m;
+        controlx += in.mouse_turn;
+        if (controlx > kControlClamp)
+            controlx = kControlClamp;
+        if (controlx < -kControlClamp)
+            controlx = -kControlClamp;
+        if (controlx != 0) {
+            int angle = angle_;
+            if (controlx > 0)
+                angle -= kAngleStep / 4;
+            else
+                angle += kAngleStep / 4;
+            if (angle < 0)
+                angle += kAngleStep;
+            if (angle >= kAngleStep)
+                angle -= kAngleStep;
+            thrust(angle, static_cast<std::int32_t>(
+                              (controlx > 0 ? controlx : -controlx) *
+                              kMoveScale));
+        }
+    } else {
+        // Rotate mode: anglefrac in 1/20-degree units; idiv truncation
+        // (C integer division), right key decreases the angle.
+        int controlx = 0;
+        if (in.turn_right)
+            controlx += m;
+        if (in.turn_left)
+            controlx -= m;
+        controlx += in.mouse_turn;
+        if (controlx > kControlClamp)
+            controlx = kControlClamp;
+        if (controlx < -kControlClamp)
+            controlx = -kControlClamp;
+        if (controlx != 0) {
+            anglefrac_ += controlx;
+            const int units = anglefrac_ / kAngleScale;
+            anglefrac_ -= units * kAngleScale;
+            angle_ -= units;
+            if (angle_ >= kAngleStep)
+                angle_ -= kAngleStep;
+            if (angle_ < 0)
+                angle_ += kAngleStep;
+        }
+    }
+
+    if (controly < 0) {
+        thrust(angle_, static_cast<std::int32_t>(-controly * kMoveScale));
+    } else if (controly > 0) {
+        int angle = angle_ + kAngleStep / 2;
+        if (angle >= kAngleStep)
+            angle -= kAngleStep;
+        thrust(angle, static_cast<std::int32_t>(controly * kBackMoveScale));
+    }
 }
 
-bool Simulation::can_move_to(double x, double y) const {
-    const double r = kRadius;
-    const double fx = std::fmod(x, 1.0);
-    const int ix = static_cast<int>(std::floor(x));
-    const double fy = std::fmod(y, 1.0);
-    const int iy = static_cast<int>(std::floor(y));
+// Thrust (WOLF3D.EXE 0x12A71; Spear wl_agent.c Thrust). Clamp the speed
+// to MINDIST*2-1, build the 16.16 displacement from the tables, clip it,
+// then collect on tile entry. (thrustspeed — the gun-bob accumulator — is
+// a render-side effect and is not modeled; the EXITTILE check maps to
+// our activate-based elevator exit.)
+void Simulation::thrust(int angle, std::int32_t speed) {
+    if (speed >= 2 * kPlayerSize)
+        speed = kMaxSpeed;  // 0xAFFF = MINDIST*2-1
+    const std::int32_t xmove = fixed_by_frac(speed, trig_.cost(angle));
+    const std::int32_t ymove = -fixed_by_frac(speed, trig_.sin[angle]);
+    const int old_tx = px_ >> kTileShift;
+    const int old_ty = py_ >> kTileShift;
+    clip_move(xmove, ymove);
+    const int tx = px_ >> kTileShift;
+    const int ty = py_ >> kTileShift;
+    if (tx != old_tx || ty != old_ty)
+        collect_cell(tx, ty);
+}
 
-    if (level_.is_blocking(ix, iy))
-        return false;
-    if (fx < r) {
-        if (level_.is_blocking(ix - 1, iy))
-            return false;
-        if (fy < r && level_.is_blocking(ix - 1, iy - 1))
-            return false;
-        if (fy > 1 - r && level_.is_blocking(ix - 1, iy + 1))
-            return false;
+// TryMove (WOLF3D.EXE 0x127A4; Spear wl_agent.c TryMove, Spear-exact).
+// 1) the ±PLAYERSIZE box must be free of solid cells (doors are actors,
+//    not statics, in the 1992 model — excluded here); 2) closed doors and
+//    living killable actors block when within MINACTORDIST on BOTH axes
+//    (the original's soft-solids; corpses, ghosts, props do not).
+bool Simulation::try_move() const {
+    const std::int32_t xl = (px_ - kPlayerSize) >> kTileShift;
+    const std::int32_t yl = (py_ - kPlayerSize) >> kTileShift;
+    const std::int32_t xh = (px_ + kPlayerSize) >> kTileShift;
+    const std::int32_t yh = (py_ + kPlayerSize) >> kTileShift;
+    for (int y = yl; y <= yh; ++y) {
+        for (int x = xl; x <= xh; ++x) {
+            if (x < 0 || y < 0 || x >= w3d::kMapSide || y >= w3d::kMapSide)
+                return false;  // map bounds act as walls
+            const auto idx =
+                static_cast<std::size_t>(y) * w3d::kMapSide + x;
+            if (level_.blocking[idx] && !door_cell_[idx])
+                return false;
+        }
     }
-    if (fx > 1 - r) {
-        if (level_.is_blocking(ix + 1, iy))
+    int al = static_cast<int>(yl), ah = static_cast<int>(yh);
+    int bl = static_cast<int>(xl), bh = static_cast<int>(xh);
+    if (al > 0)
+        --al;
+    if (ah < static_cast<int>(w3d::kMapSide) - 1)
+        ++ah;
+    if (bl > 0)
+        --bl;
+    if (bh < static_cast<int>(w3d::kMapSide) - 1)
+        ++bh;
+    // Closed doors (actors while closed in the 1992 model).
+    for (int y = al; y <= ah; ++y) {
+        for (int x = bl; x <= bh; ++x) {
+            if (x < 0 || y < 0 || x >= w3d::kMapSide || y >= w3d::kMapSide)
+                continue;
+            const auto idx =
+                static_cast<std::size_t>(y) * w3d::kMapSide + x;
+            if (!door_cell_[idx] || !level_.blocking[idx])
+                continue;
+            const std::int32_t cx =
+                static_cast<std::int32_t>(x) * kTileGlobal + kTileGlobal / 2;
+            const std::int32_t cy =
+                static_cast<std::int32_t>(y) * kTileGlobal + kTileGlobal / 2;
+            const std::int32_t dx = px_ - cx;
+            if (dx < -kMinActorDist || dx > kMinActorDist)
+                continue;
+            const std::int32_t dy = py_ - cy;
+            if (dy < -kMinActorDist || dy > kMinActorDist)
+                continue;
             return false;
-        if (fy < r && level_.is_blocking(ix + 1, iy - 1))
-            return false;
-        if (fy > 1 - r && level_.is_blocking(ix + 1, iy + 1))
-            return false;
+        }
     }
-    if (fy < r && level_.is_blocking(ix, iy - 1))
+    // Living enemies / bosses (shootable actors).
+    for (const auto& a : level_.actors) {
+        if (a.removed || !a.alive || !a.def || !a.def->killable)
+            continue;
+        if (a.x < static_cast<std::uint16_t>(bl) ||
+            a.x > static_cast<std::uint16_t>(bh) ||
+            a.y < static_cast<std::uint16_t>(al) ||
+            a.y > static_cast<std::uint16_t>(ah))
+            continue;
+        const std::int32_t cx =
+            static_cast<std::int32_t>(a.x) * kTileGlobal + kTileGlobal / 2;
+        const std::int32_t cy =
+            static_cast<std::int32_t>(a.y) * kTileGlobal + kTileGlobal / 2;
+        const std::int32_t dx = px_ - cx;
+        if (dx < -kMinActorDist || dx > kMinActorDist)
+            continue;
+        const std::int32_t dy = py_ - cy;
+        if (dy < -kMinActorDist || dy > kMinActorDist)
+            continue;
         return false;
-    if (fy > 1 - r && level_.is_blocking(ix, iy + 1))
-        return false;
+    }
     return true;
 }
 
-void Simulation::move(double length, double sideways) {
-    const int oldx = static_cast<int>(std::floor(px_));
-    const int oldy = static_cast<int>(std::floor(py_));
-    const double nx = px_ + pdx_ * length - pdy_ * sideways;
-    const double ny = py_ + pdy_ * length + pdx_ * sideways;
-    // axis-separated, exactly like the reference
-    if (can_move_to(nx, py_))
-        px_ = nx;
-    if (can_move_to(px_, ny))
-        py_ = ny;
-    const int nxx = static_cast<int>(std::floor(px_));
-    const int nyy = static_cast<int>(std::floor(py_));
-    if (nxx != oldx || nyy != oldy)
-        collect_cell(nxx, nyy);
+// ClipMove (WOLF3D.EXE 0x1292D; Spear wl_agent.c ClipMove, Spear-exact):
+// try x+y, then x alone, then y alone, else keep the old position. The
+// rejected combined move emits the wall-hit sound (the 1992 binary plays
+// HALTSND = PCM 0 — the original's "Halt!" — when no sound is already
+// playing; the sim emits per blocked move and the app dedupes). The
+// noclip branch is not modeled (no noclip in the sim).
+void Simulation::clip_move(std::int32_t xmove, std::int32_t ymove) {
+    const std::int32_t basex = px_;
+    const std::int32_t basey = py_;
+    px_ = basex + xmove;
+    py_ = basey + ymove;
+    if (try_move())
+        return;
+    emit(Event::SfxPushwall, 5, x(), y());
+    px_ = basex + xmove;
+    py_ = basey;
+    if (try_move())
+        return;
+    px_ = basex;
+    py_ = basey + ymove;
+    if (try_move())
+        return;
+    px_ = basex;
+    py_ = basey;
 }
 
 // ------------------------------------------------------------- things
@@ -175,14 +412,16 @@ void Simulation::collect_cell(int cx, int cy) {
 // ------------------------------------------------------------- activate
 
 void Simulation::do_activate() {
+    const double px = x(), py = y();
+    const double pdx = dx(), pdy = dy();
     int dx = 0, dy = 0;
-    int cx = static_cast<int>(std::floor(px_));
-    int cy = static_cast<int>(std::floor(py_));
-    if (std::abs(pdx_) >= std::abs(pdy_)) {
-        dx = pdx_ >= 0 ? 1 : -1;
+    int cx = static_cast<int>(std::floor(px));
+    int cy = static_cast<int>(std::floor(py));
+    if (std::abs(pdx) >= std::abs(pdy)) {
+        dx = pdx >= 0 ? 1 : -1;
         cx += dx;
     } else {
-        dy = pdy_ >= 0 ? 1 : -1;
+        dy = pdy >= 0 ? 1 : -1;
         cy += dy;
     }
     if (cx < 0 || cy < 0 || cx >= w3d::kMapSide || cy >= w3d::kMapSide)
@@ -214,10 +453,10 @@ void Simulation::do_activate() {
         const bool was_blocking = level_.blocking[idx];
         if (!was_blocking) {
             // currently open: the door cannot close onto the player
-            if ((dx > 0 && cx - px_ <= kRadius) ||
-                (dx < 0 && px_ - cx - 1 <= kRadius) ||
-                (dy > 0 && cy - py_ <= kRadius) ||
-                (dy < 0 && py_ - cy - 1 <= kRadius))
+            if ((dx > 0 && cx - px <= kDoorCloseGuard) ||
+                (dx < 0 && px - cx - 1 <= kDoorCloseGuard) ||
+                (dy > 0 && cy - py <= kDoorCloseGuard) ||
+                (dy < 0 && py - cy - 1 <= kDoorCloseGuard))
                 return;
             level_.blocking[idx] = true;  // closing blocks immediately
         }
@@ -253,9 +492,11 @@ void Simulation::do_shoot() {
     if (weapon_ticks_ > 0)
         return;  // reference: only when the weapon animation is idle
     weapon_ticks_ = kWeaponCooldown;
+    const double px = x(), py = y();
+    const double pdx = dx(), pdy = dy();
     // WS5: weapon fire sound at the player's position.
-    emit(Event::SfxWeapon, 0, px_, py_);
-    const double d = ray_distance(px_, py_, pdx_, pdy_);
+    emit(Event::SfxWeapon, 0, px, py);
+    const double d = ray_distance(px, py, pdx, pdy);
 
     // reference: stable-sort things by rx descending, iterate in reverse
     struct Rx {
@@ -267,9 +508,9 @@ void Simulation::do_shoot() {
     for (auto& a : level_.actors) {
         if (a.removed)
             continue;
-        const double rx0 = a.wx() - px_;
-        const double ry0 = a.wy() - py_;
-        sorted.push_back({&a, rx0 * pdx_ + ry0 * pdy_});
+        const double rx0 = a.wx() - px;
+        const double ry0 = a.wy() - py;
+        sorted.push_back({&a, rx0 * pdx + ry0 * pdy});
     }
     std::stable_sort(sorted.begin(), sorted.end(),
                      [](const Rx& p, const Rx& q) { return p.rx > q.rx; });
@@ -280,9 +521,9 @@ void Simulation::do_shoot() {
         if (e.rx >= d)
             break;
         Actor* a = e.a;
-        const double ry0 = a->wy() - py_;
-        const double rx0 = a->wx() - px_;
-        const double ry = -rx0 * pdy_ + ry0 * pdx_;
+        const double ry0 = a->wy() - py;
+        const double rx0 = a->wx() - px;
+        const double ry = -rx0 * pdy + ry0 * pdx;
         if (std::abs(ry) <= kShotSpread && a->alive &&
             a->def && a->def->killable) {
             a->alive = false;
@@ -347,33 +588,8 @@ void Simulation::tick(const SimInput& in) {
     update_door_timers();
     update_wall_timers();
 
-    // turn
-    int turn_amount = 0;
-    if (in.turn_right)
-        turn_amount += 1;
-    if (in.turn_left)
-        turn_amount -= 1;
-    if (turn_amount != 0)
-        turn(turn_amount * kTurnSpeed);
-
-    // move (reference: diagonal = both / sqrt(2))
-    double forward = 0.0, sideways = 0.0;
-    if (in.forward)
-        forward += kSpeed;
-    if (in.backward)
-        forward -= kSpeed;
-    if (in.strafe_left)
-        sideways -= kSpeed;
-    if (in.strafe_right)
-        sideways += kSpeed;
-    if (forward != 0.0) {
-        if (sideways != 0.0)
-            move(forward / std::sqrt(2.0), sideways / std::sqrt(2.0));
-        else
-            move(forward);
-    } else if (sideways != 0.0) {
-        move(0.0, sideways);
-    }
+    // 1992 ControlMovement: strafe/rotate, then forward/backward.
+    control_movement(in);
 
     if (in.activate)
         do_activate();
@@ -405,11 +621,12 @@ int Simulation::thing_count() const {
 std::string Simulation::tick_line() const {
     char buf[256];
     std::snprintf(buf, sizeof buf,
-                  "t=%07llu x=%.9f y=%.9f fx=%.9f fy=%.9f%s%s kills=%02d/%02d "
+                  "t=%07llu x=%.9f y=%.9f fx=%.9f fy=%.9f%s%s ang=%03d "
+                  "kills=%02d/%02d "
                   "trs=%02d/%02d sec=%02d/%02d ent=%03d drs=%02d pus=%02d "
                   "wpn=%02d %s\n",
-                  static_cast<unsigned long long>(tick_count_), px_, py_, pdx_,
-                  pdy_, gold_ ? " g" : "  ", silver_ ? "s" : " ",
+                  static_cast<unsigned long long>(tick_count_), x(), y(), dx(),
+                  dy(), gold_ ? " g" : "  ", silver_ ? "s" : " ", angle_,
                   score_.kills, level_.total_kills, score_.treasures,
                   level_.total_treasures, score_.secrets, level_.total_secrets,
                   alive_enemies(), active_doors(), active_pushwalls(),
@@ -426,6 +643,7 @@ SimInput walk_input(std::uint32_t tick) {
     in.strafe_right = (tick % 64) >= 56;
     in.turn_right = (tick % 128) < 32;
     in.turn_left = (tick % 128) >= 96;
+    in.run = (tick % 256) >= 128;  // 1992 Ctrl-hold coverage
     in.activate = (tick % 40) == 0;
     in.shoot = (tick % 25) == 0;
     return in;

@@ -1,14 +1,16 @@
 // src/main.cpp — Phase 3 application entry point (M3).
 //
-// Runs the headless simulation (Phase 2) at 60 ticks/s and renders each
-// frame with the Vulkan raycaster (frame.cpp + the compute passes). Input
-// comes from the reference keymap (arrows = move/turn, q/d = strafe, held;
-// f/Control shoot, space activate) plus relative mouse turning, or, for
-// deterministic runs, from an input script:
+// Runs the headless simulation (1992 integer-angle movement model) at the
+// original engine rate (~70 ticks/s; one sim tick = one original frame
+// with tics = 1) and renders each frame with the Vulkan raycaster
+// (frame.cpp + the compute passes). Input comes from the 1992 keymap
+// (arrows = move/turn, q/d = strafe, Ctrl = run, held; f shoot, space
+// activate) plus relative mouse turning, or, for deterministic runs,
+// from an input script:
 //
 //   --script FILE   text lines:
 //     - "START END KEY ...": movement keys (ArrowUp ArrowDown ArrowLeft
-//       ArrowRight z s q d) held on ticks START..END-1;
+//       ArrowRight z s q d Ctrl) held on ticks START..END-1;
 //     - "START shoot" / "START activate": one-shot event on tick START;
 //     - lines starting with '#' are comments.
 //
@@ -63,6 +65,7 @@ using w3d::game::kBwd;
 using w3d::game::kFwd;
 using w3d::game::kLeft;
 using w3d::game::kRight;
+using w3d::game::kRun;
 using w3d::game::kStrafeL;
 using w3d::game::kStrafeR;
 using w3d::game::LiveInput;
@@ -88,26 +91,34 @@ const char* fullscreen_mode_name(w3d::render::FullscreenMode m) {
 
 // ---- WS5: SFX mapping (sim event -> bank index) ----
 // PCM SFX are indexed 0..sfx_count-1 in file order. FM effects are indexed
-// by chunk number; search by name. Indices below are best-guess values from
-// the original game data and MUST be verified by ear (probe_audio_bank.txt
-// captured the real names/indices in a previous session).
+// by chunk number; search by name. The PCM indices below are the original
+// sound table from the 1992 id source (WL_MAIN.C InitDigiMap /
+// wolfdigimap), not guesses: door = OPENDOORSND (the close sound,
+// CLOSEDOORSND = 2, is a WS7 follow-up), pickup = SLURPIESND, enemy death
+// = AHHHGSND, level exit = LEVELDONESND, wall hit = HALTSND (the original
+// "Halt!" that ClipMove plays — verified in the binary: ClipMove pushes 0
+// before SD_PlaySound). SfxWeapon keeps the WS5 FM "SHOT2" choice (the
+// 1992 pistol is PCM ATKPISTOLSND = 5; the FM effect is the verified
+// higher-quality version).
 struct SfxEntry {
     const char* fm_name;  // non-null: search fm vector by this name
     int pcm_index;        // used when fm_name is null (-1 = not a PCM SFX)
 };
 static const SfxEntry kSfxMapBase[] = {
-    /* SfxWeapon */ {"SHOT2", -1},   // FM effect
-    /* SfxDoor */   {nullptr,  9},   // PCM SFX
-    /* SfxPickup */ {nullptr,  3},   // PCM SFX
-    /* SfxEnemyDie */{nullptr, 17},  // PCM SFX
-    /* SfxLevelExit */{nullptr, 50}, // PCM SFX
+    /* SfxWeapon */ {"SHOT2", -1},    // FM effect
+    /* SfxDoor */   {nullptr,  3},    // OPENDOORSND
+    /* SfxPickup */ {nullptr,  22},   // SLURPIESND
+    /* SfxEnemyDie */{nullptr, 17},   // AHHHGSND
+    /* SfxLevelExit */{nullptr, 30},  // LEVELDONESND
+    /* SfxPushwall */{nullptr, 0},    // HALTSND
 };
 static const SfxEntry kSfxMapSod[] = {
     /* SfxWeapon */ {"SHOT2", -1},   // FM effect (SOD reuses the name)
-    /* SfxDoor */   {nullptr,  9},
-    /* SfxPickup */ {nullptr,  3},
-    /* SfxEnemyDie */{nullptr, 17},
-    /* SfxLevelExit */{nullptr, 50},
+    /* SfxDoor */   {nullptr,  3},   // OPENDOORSND (SoD)
+    /* SfxPickup */ {nullptr,  18},  // SLURPIESND (SoD)
+    /* SfxEnemyDie */{nullptr, 15},  // AHHHGSND (SoD)
+    /* SfxLevelExit */{nullptr, 22}, // LEVELDONESND (SoD)
+    /* SfxPushwall */{nullptr, 0},   // HALTSND (SoD)
 };
 
 inline int find_fm_chunk(const w3d::AudioBank& bank, const char* name) {
@@ -315,7 +326,7 @@ struct Script {
     std::vector<std::uint8_t> held{};  // bitmask of held movement keys
     std::size_t ticks = 0;
 
-    // Reference keymap: arrows + z/s move/turn; q/d strafe.
+    // 1992 keymap: arrows + z/s move/turn; q/d strafe; Ctrl run.
     static std::uint8_t key_mask(const std::string& k) {
         if (k == "ArrowUp" || k == "z")
             return kFwd;
@@ -329,6 +340,8 @@ struct Script {
             return kStrafeL;
         if (k == "d")
             return kStrafeR;
+        if (k == "Ctrl" || k == "ctrl" || k == "control")
+            return kRun;
         return 0;
     }
 
@@ -343,6 +356,7 @@ struct Script {
         in.turn_right = h & kRight;
         in.strafe_left = h & kStrafeL;
         in.strafe_right = h & kStrafeR;
+        in.run = h & kRun;
         in.shoot = shoot[tick];
         in.activate = activate[tick];
         return in;
@@ -716,11 +730,12 @@ int main(int argc, char** argv) {
                 }
             }
             if (!scripted)
-                SDL_Delay(16);  // ~60 Hz
+                SDL_Delay(14);  // ~70 Hz (1992 engine rate; Windows timer
+                                // granularity gives ~64 Hz — documented)
         }
         if (args.pose) {
-            std::printf("pose x=%.17g y=%.17g dx=%.17g dy=%.17g\n", sim.x(),
-                        sim.y(), sim.dx(), sim.dy());
+            std::printf("pose x=%.17g y=%.17g dx=%.17g dy=%.17g ang=%d\n",
+                        sim.x(), sim.y(), sim.dx(), sim.dy(), sim.angle());
         }
         } else {
             // ---- Scene mode (WS2): scene machine + full-res menus ----
@@ -1063,7 +1078,8 @@ int main(int argc, char** argv) {
                         fps_frames = frame_idx;
                     }
                 }
-                SDL_Delay(16);  // ~60 Hz
+                SDL_Delay(14);  // ~70 Hz (1992 engine rate; Windows timer
+                                // granularity gives ~64 Hz — documented)
             }
             // WS4: clean-exit save — covers the first run (missing or
             // corrupt file: rewrite the effective defaults) and any change
