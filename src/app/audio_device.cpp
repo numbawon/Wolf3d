@@ -34,7 +34,13 @@ namespace w3d::app {
 namespace {
 constexpr ma_uint32 kSampleRate = 48000;
 constexpr ma_uint32 kChannels = 2;
-constexpr double kPcmSfxRate = 11025.0;  // PCM SFX assumed rate
+// AUDIOT region 0..85 is PC-speaker effect data that merely *fits* the PCM
+// chunk shape; it is not the digitized bank and is unused by the game after
+// WS7. The rate is nominal (the data is not real audio).
+constexpr double kPcmSfxRate = 11025.0;
+// 1992 digitized SFX rate (ORIGSAMPLERATE in the id sound driver; the VSWAP
+// digi chunks are decoded at this rate — see docs/formats.md).
+constexpr double kDigiSfxRate = 7042.0;
 }  // namespace
 
 struct AudioDevice::Impl {
@@ -141,20 +147,34 @@ void AudioDevice::setBank(const w3d::AudioBank* bank) {
     bank_ = bank;
 }
 
+void AudioDevice::setDigiBank(const w3d::Vswap* vswap) {
+    std::lock_guard<std::mutex> lock(mixerMutex_);
+    digi_ = vswap;
+}
+
 void AudioDevice::playSfx(const SfxPlay& sfx) {
     const w3d::AudioBank* bank = nullptr;
+    const w3d::Vswap* digi = nullptr;
     {
         std::lock_guard<std::mutex> lock(mixerMutex_);
         bank = bank_;
+        digi = digi_;
     }
-    if (sfx.bankIndex < 0 || bank == nullptr)
+    if (sfx.bankIndex < 0 ||
+        (sfx.isDigi ? digi == nullptr : bank == nullptr))
         return;
     const auto idx = static_cast<std::size_t>(sfx.bankIndex);
 
     // Decode/render the SFX on the app thread, before the lock.
     std::vector<float> src;
     double inRate = kPcmSfxRate;
-    if (sfx.isFm) {
+    if (sfx.isDigi) {
+        if (idx < digi->digi.size()) {
+            src = w3d::audio::decodePcm(digi->digi[idx].data(),
+                                        digi->digi[idx].size(), 8);
+            inRate = kDigiSfxRate;
+        }
+    } else if (sfx.isFm) {
         if (idx < bank->fm.size() && bank->fm[idx]) {
             src = w3d::imf::renderFx(*bank->fm[idx]);
             inRate = static_cast<double>(w3d::Opl2::kRate);

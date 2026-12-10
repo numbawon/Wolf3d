@@ -21,14 +21,17 @@
 #include "audio/mixer.hpp"
 #include "w3d/audio.hpp"
 #include "w3d/imf.hpp"
+#include "w3d/vswap.hpp"
 
 namespace w3d::app {
 
-// One SFX to play: bank index + whether it's an FM effect, plus a
-// pre-computed pan/gain.
+// One SFX to play: bank index + source kind, plus a pre-computed pan/gain.
 struct SfxPlay {
-    int bankIndex = -1;   // index into AudioBank.sfx (PCM) or AudioBank.fm chunk (FM)
-    bool isFm = false;    // true = FM effect at fm[chunk], false = PCM SFX at sfx[idx]
+    // Index into the source: AudioBank.fm chunk (FM), AudioBank.sfx (legacy
+    // AUDIOT "PCM" blips) or Vswap::digi (1992 digitized sound, 7042 Hz).
+    int bankIndex = -1;
+    bool isFm = false;
+    bool isDigi = false;  // true = VSWAP digitized bank
     float pan = 0.0f;     // -1 left .. +1 right
     float gain = 1.0f;    // 0..1
 };
@@ -63,6 +66,10 @@ public:
     // reset to nullptr first). Until a bank is set, playSfx() is a no-op.
     void setBank(const w3d::AudioBank* bank);
 
+    // The 1992 digitized sound bank (VSWAP sound chunks, 7042 Hz). SfxPlay
+    // with isDigi indexes Vswap::digi. Null = digi SFX are silent.
+    void setDigiBank(const w3d::Vswap* vswap);
+
     // Play a positional SFX. pan/gain are computed by the caller from the
     // sound's world position relative to the player (Mixer::position).
     void playSfx(const SfxPlay& sfx);
@@ -90,6 +97,7 @@ private:
 
     mutable std::mutex mixerMutex_;
     const w3d::AudioBank* bank_ = nullptr;
+    const w3d::Vswap* digi_ = nullptr;
     const w3d::imf::MusicTrack* musicTrack_ = nullptr;
     w3d::audio::Mixer mixer_{48000};
     std::vector<float> mixL_, mixR_;

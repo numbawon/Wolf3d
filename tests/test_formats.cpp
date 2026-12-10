@@ -196,7 +196,19 @@ static void test_vswap() {
     auto& v = *res;
     CHECK_EQ(v.walls.size(), 106u);
     CHECK_EQ(v.sprites.size(), 436u);
-    CHECK_EQ(v.sounds.size(), 121u);
+    CHECK_EQ(v.digi.size(), 121u);
+    // Digi bank: 8-bit mono @ 7042 Hz (docs/formats.md). Chunks are up to
+    // 4096 samples (variable length, trailing silence included).
+    for (const auto& c : v.digi)
+        CHECK(c.size() > 0 && c.size() <= 4096);
+    // Goldens: HALT (digi 0), OPENDOORSND (digi 3), ATKPISTOLSND (digi 5)
+    // leading samples (the wolfdigimap pins these soundnames).
+    CHECK_EQ(v.digi[0][0], 0x81);
+    CHECK_EQ(v.digi[0][1], 0x81);
+    CHECK_EQ(v.digi[3][0], 0x89);
+    CHECK_EQ(v.digi[3][1], 0x7c);
+    CHECK_EQ(v.digi[5][0], 0x75);
+    CHECK_EQ(v.digi[5][2], 0x6e);
 
     // Wall 0: golden is the first 16 bytes in file order = column 0, rows
     // 0..15. Our storage is row-major (idx[r*64+c]), so column 0 row i is

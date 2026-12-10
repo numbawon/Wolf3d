@@ -111,10 +111,11 @@ public:
     // these each frame and maps them to mixer voices / music / messages.
     struct Event {
         enum Type { None, SfxWeapon, SfxDoor, SfxPickup, SfxEnemyDie,
-                    SfxPlayerDie, SfxPushwall, SfxLevelExit, Message, Rumble };
+                    SfxPlayerDie, SfxPushwall, SfxLevelExit, Message, Rumble,
+                    SfxSound };
         Type type = None;
-        // Sfx: index into the app's SFX mapping table (bank index + isFm
-        //     resolved by the app). Position (world coords) for pan.
+        // SfxSound: the 1992 soundname (game/sndnames.hpp). The legacy
+        // Sfx* types index the app's bridge table instead (retired by WS7a).
         int sfxIndex = -1;
         double wx = 0.0, wy = 0.0;
         // Message text.

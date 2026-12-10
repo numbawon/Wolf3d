@@ -23,6 +23,7 @@
 #include "game/input.hpp"
 #include "game/level.hpp"
 #include "game/sim.hpp"
+#include "game/sndnames.hpp"
 #include "w3d/maps.hpp"
 
 using namespace w3d;
@@ -960,6 +961,59 @@ static void test_walk_all_maps() {
 
 // ------------------------------------------------------------ registration
 
+// 1992 wolfdigimap spot checks (game/sndnames.hpp vs idsrc/WL_MAIN.C).
+static void test_sndnames_digimap() {
+    g_current = "sndnames_digimap";
+    // Registered WL6 branch.
+    CHECK_EQ(digi_index(kHalt), 0);
+    CHECK_EQ(digi_index(kCloseDoor), 2);
+    CHECK_EQ(digi_index(kOpenDoor), 3);
+    CHECK_EQ(digi_index(kAtkMachineGun), 4);
+    CHECK_EQ(digi_index(kAtkPistol), 5);
+    CHECK_EQ(digi_index(kAtkGatling), 6);
+    CHECK_EQ(digi_index(kTakeDamage), 14);
+    CHECK_EQ(digi_index(kAhhhg), 17);
+    CHECK_EQ(digi_index(kSlurpie), 22);
+    CHECK_EQ(digi_index(kLevelDone), 30);
+    CHECK_EQ(digi_index(kPushWall), 15);
+    CHECK_EQ(digi_index(kDeathScream1), 12);
+    CHECK_EQ(digi_index(kDeathScream2), 13);
+    CHECK_EQ(digi_index(kDeathScream3), 13);  // double-mapped in 1992
+    CHECK_EQ(digi_index(kDogBark), 1);
+    CHECK_EQ(digi_index(kLeben), 20);
+    CHECK_EQ(digi_index(kNaziFire), 21);
+    CHECK_EQ(digi_index(kBossFire), 10);
+    CHECK_EQ(digi_index(kSsFire), 11);
+    CHECK_EQ(digi_index(kDeathScream6), 39);
+    CHECK_EQ(digi_index(kDonner), 36);
+    // FM-only (no digitized form).
+    CHECK_EQ(digi_index(kAtkKnife), -1);
+    CHECK_EQ(digi_index(kSelectWpn), -1);
+    CHECK_EQ(digi_index(kNoWay), -1);
+    CHECK_EQ(digi_index(kGetKey), -1);
+    CHECK_EQ(digi_index(kGetAmmo), -1);
+    CHECK_EQ(digi_index(kHealth1), -1);
+    CHECK_EQ(digi_index(kHealth2), -1);
+    CHECK_EQ(digi_index(kGetMachine), -1);
+    CHECK_EQ(digi_index(kGetGatling), -1);
+    CHECK_EQ(digi_index(kBonus1), -1);
+    CHECK_EQ(digi_index(kBonus1Up), -1);
+    CHECK_EQ(digi_index(kDoNothing), -1);
+    // SoD branch: same first slots, AHHHG moved 17 -> 15.
+    CHECK_EQ(digi_index_sod(kHalt), 0);
+    CHECK_EQ(digi_index_sod(kAtkPistol), 5);
+    CHECK_EQ(digi_index_sod(kPushWall), 13);
+    CHECK_EQ(digi_index_sod(kAhhhg), 15);
+    CHECK_EQ(digi_index_sod(kSlurpie), 18);
+    CHECK_EQ(digi_index_sod(kLevelDone), 22);
+    CHECK_EQ(digi_index_sod(kDogBark), 1);
+    CHECK_EQ(digi_index_sod(kGetGatling), 38);
+    CHECK_EQ(digi_index_sod(kAtkKnife), -1);
+    // Bounds.
+    CHECK_EQ(digi_index(-1), -1);
+    CHECK_EQ(digi_index(kNumSounds), -1);
+}
+
 static Register r_classify("classify_actors", test_classify_actors);
 static Register r_level("level_build_synthetic", test_level_build_synthetic);
 static Register r_door("door_open_close", test_door_open_close);
@@ -970,6 +1024,7 @@ static Register r_turn1992("1992_turn", test_1992_turn);
 static Register r_speeds1992("1992_speeds", test_1992_speeds);
 static Register r_soft1992("1992_soft_solids", test_1992_soft_solids);
 static Register r_slide1992("1992_axis_slide", test_1992_axis_slide);
+static Register r_snd("sndnames_digimap", test_sndnames_digimap);
 static void test_input_gamepad() {
     g_current = "input_gamepad";
     using namespace w3d::game::gamepad;

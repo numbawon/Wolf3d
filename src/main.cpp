@@ -47,6 +47,7 @@
 #include "game/input.hpp"
 #include "game/level.hpp"
 #include "game/sim.hpp"
+#include "game/sndnames.hpp"
 #include "render/frame.hpp"
 #include "render/renderer.hpp"
 #include "render/window.hpp"
@@ -89,43 +90,63 @@ const char* fullscreen_mode_name(w3d::render::FullscreenMode m) {
     return "?";
 }
 
-// ---- WS5: SFX mapping (sim event -> bank index) ----
-// PCM SFX are indexed 0..sfx_count-1 in file order. FM effects are indexed
-// by chunk number; search by name. The PCM indices below are the original
-// sound table from the 1992 id source (WL_MAIN.C InitDigiMap /
-// wolfdigimap), not guesses: door = OPENDOORSND (the close sound,
-// CLOSEDOORSND = 2, is a WS7 follow-up), pickup = SLURPIESND, enemy death
-// = AHHHGSND, level exit = LEVELDONESND, wall hit = HALTSND (the original
-// "Halt!" that ClipMove plays — verified in the binary: ClipMove pushes 0
-// before SD_PlaySound). SfxWeapon keeps the WS5 FM "SHOT2" choice (the
-// 1992 pistol is PCM ATKPISTOLSND = 5; the FM effect is the verified
-// higher-quality version).
-struct SfxEntry {
-    const char* fm_name;  // non-null: search fm vector by this name
-    int pcm_index;        // used when fm_name is null (-1 = not a PCM SFX)
-};
-static const SfxEntry kSfxMapBase[] = {
-    /* SfxWeapon */ {"SHOT2", -1},    // FM effect
-    /* SfxDoor */   {nullptr,  3},    // OPENDOORSND
-    /* SfxPickup */ {nullptr,  22},   // SLURPIESND
-    /* SfxEnemyDie */{nullptr, 17},   // AHHHGSND
-    /* SfxLevelExit */{nullptr, 30},  // LEVELDONESND
-    /* SfxPushwall */{nullptr, 0},    // HALTSND
-};
-static const SfxEntry kSfxMapSod[] = {
-    /* SfxWeapon */ {"SHOT2", -1},   // FM effect (SOD reuses the name)
-    /* SfxDoor */   {nullptr,  3},   // OPENDOORSND (SoD)
-    /* SfxPickup */ {nullptr,  18},  // SLURPIESND (SoD)
-    /* SfxEnemyDie */{nullptr, 15},  // AHHHGSND (SoD)
-    /* SfxLevelExit */{nullptr, 22}, // LEVELDONESND (SoD)
-    /* SfxPushwall */{nullptr, 0},   // HALTSND (SoD)
+// ---- WS7: 1992 sound routing (sim event -> SFX voice) ----
+// The sim emits Event::SfxSound carrying a 1992 soundname (game/sndnames.
+// hpp). Resolution mirrors the 1992 SD_PlaySound: the digitized form wins
+// when the wolfdigimap has one (a VSWAP digi chunk, 7042 Hz); otherwise the
+// FM effect from AUDIOT's ADLIB region (chunk 87 + soundname) is played.
+// Until the sim switches over, the WS5 event types bridge to soundnames:
+// SfxWeapon = ATKPISTOLSND, SfxDoor = OPENDOORSND, SfxPickup = SLURPIESND,
+// SfxEnemyDie = AHHHGSND, SfxLevelExit = LEVELDONESND, SfxPushwall = HALTSND.
+struct SfxResolver {
+    const w3d::AudioBank* bank = nullptr;
+    const w3d::Vswap* vswap = nullptr;
+    bool sod = false;
+
+    [[nodiscard]] std::optional<w3d::app::SfxPlay> resolve(int snd) const {
+        if (snd < 0 || snd >= w3d::game::kNumSounds)
+            return std::nullopt;
+        const int d =
+            sod ? w3d::game::digi_index_sod(snd) : w3d::game::digi_index(snd);
+        if (d >= 0 && vswap && d < static_cast<int>(vswap->digi.size())) {
+            w3d::app::SfxPlay sp;
+            sp.bankIndex = d;
+            sp.isDigi = true;
+            return sp;
+        }
+        if (bank) {
+            const auto chunk =
+                87u + static_cast<std::size_t>(snd);  // ADLIB region
+            if (chunk < bank->fm.size() && bank->fm[chunk]) {
+                w3d::app::SfxPlay sp;
+                sp.bankIndex = static_cast<int>(chunk);
+                sp.isFm = true;
+                return sp;
+            }
+        }
+        return std::nullopt;
+    }
 };
 
-inline int find_fm_chunk(const w3d::AudioBank& bank, const char* name) {
-    for (std::size_t i = 0; i < bank.fm.size(); ++i)
-        if (bank.fm[i] && bank.fm[i]->name == name)
-            return static_cast<int>(i);
-    return -1;
+// The WS5 event types (retired by the WS7a sim) bridged to 1992 soundnames.
+inline int legacy_event_snd(w3d::game::Simulation::Event::Type t) {
+    using T = w3d::game::Simulation::Event::Type;
+    switch (t) {
+        case T::SfxWeapon:
+            return w3d::game::kAtkPistol;
+        case T::SfxDoor:
+            return w3d::game::kOpenDoor;
+        case T::SfxPickup:
+            return w3d::game::kSlurpie;
+        case T::SfxEnemyDie:
+            return w3d::game::kAhhhg;
+        case T::SfxLevelExit:
+            return w3d::game::kLevelDone;
+        case T::SfxPushwall:
+            return w3d::game::kHalt;
+        default:
+            return -1;
+    }
 }
 
 // ---- WS5: level -> music track index ----
@@ -150,18 +171,21 @@ inline int music_for_level(int level, bool sod, int track_count) {
     return map[level] % track_count;
 }
 
-// ---- WS5: sim events -> mixer voices ----
-// Maps the events of the most recent sim tick to SFX voices, panned and
-// attenuated relative to the player.
+// ---- WS7: sim events -> mixer voices ----
+// Resolves each event's 1992 soundname (digi bank first, FM fallback —
+// see SfxResolver) and pans/attenuates it relative to the player.
 inline void play_sim_events(w3d::app::AudioDevice& dev,
                             const w3d::AudioBank& bank,
+                            const w3d::Vswap& vswap,
                             const w3d::game::Simulation& sim, bool sod,
                             SDL_Gamepad* pad = nullptr) {
     using Event = w3d::game::Simulation::Event;
     constexpr double kMaxDist = 1000.0;  // cells at which the gain reaches 0
     constexpr double kNearDist = 0.5;    // closer than this: no panning
-    const auto& sfx_map = sod ? kSfxMapSod : kSfxMapBase;
-    const std::size_t map_size = sizeof(kSfxMapBase) / sizeof(kSfxMapBase[0]);
+    SfxResolver resolver;
+    resolver.bank = &bank;
+    resolver.vswap = &vswap;
+    resolver.sod = sod;
     const double facing = std::atan2(sim.dy(), sim.dx());
     for (const Event& sev : sim.events()) {
         // WS6: rumble on the connected pad (damage only).
@@ -178,25 +202,23 @@ inline void play_sim_events(w3d::app::AudioDevice& dev,
                         : 100u);
             continue;
         }
-        if (sev.type == Event::None || sev.sfxIndex < 0 ||
-            static_cast<std::size_t>(sev.sfxIndex) >= map_size)
+        if (sev.type == Event::None)
             continue;
-        const auto& entry = sfx_map[static_cast<std::size_t>(sev.sfxIndex)];
-        w3d::app::SfxPlay sp;
+        const int snd = (sev.type == Event::SfxSound)
+            ? sev.sfxIndex
+            : legacy_event_snd(sev.type);
+        if (snd < 0)
+            continue;
+        const auto sp_opt = resolver.resolve(snd);
+        if (!sp_opt)
+            continue;
+        w3d::app::SfxPlay sp = *sp_opt;
         w3d::audio::Mixer::position(sev.wx, sev.wy, sim.x(), sim.y(), facing,
                                     kMaxDist, sp.pan, sp.gain);
         // A sound at the player's own position has no direction.
         if (std::hypot(sev.wx - sim.x(), sev.wy - sim.y()) < kNearDist)
             sp.pan = 0.0f;
-        if (entry.fm_name) {
-            sp.bankIndex = find_fm_chunk(bank, entry.fm_name);
-            sp.isFm = true;
-        } else {
-            sp.bankIndex = entry.pcm_index;
-            sp.isFm = false;
-        }
-        if (sp.bankIndex >= 0)
-            dev.playSfx(sp);
+        dev.playSfx(sp);
     }
 }
 
@@ -527,6 +549,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<w3d::app::AudioDevice> audio_dev =
         std::make_unique<w3d::app::AudioDevice>(cfg.audio.device_id);
     audio_dev->setBank(&bank);
+    audio_dev->setDigiBank(&vswap);
     audio_dev->setMasterVolume(
         static_cast<float>(cfg.audio.master_volume) / 100.0f);
     audio_dev->setMusicVolume(
@@ -655,7 +678,7 @@ int main(int argc, char** argv) {
             sim.tick(in);
             // WS5: consume sim events and map them to mixer voices.
             if (audio_dev)
-                play_sim_events(*audio_dev, bank, sim, args.sod);
+                play_sim_events(*audio_dev, bank, vswap, sim, args.sod);
             // The frame must be built at the renderer's live scale: the
             // config's res_scale (and its Options live-apply) drive the
             // renderer, and args.res_scale is only the CLI seed for the
@@ -1024,7 +1047,7 @@ int main(int argc, char** argv) {
                         // WS5: consume sim events and map them to audio.
                         // WS6: Rumble events also reach the gamepad.
                         if (audio_dev)
-                            play_sim_events(*audio_dev, bank, *scene_sim,
+                            play_sim_events(*audio_dev, bank, vswap, *scene_sim,
                                             args.sod, pad);
                         // Same live-scale rule as the legacy loop above.
                         w3d::render::build_frame(frame, *scene_sim, prev_snap,
