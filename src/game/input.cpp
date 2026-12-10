@@ -25,11 +25,11 @@ std::uint8_t movement_key_mask(const char* key) {
         return kBwd;
     if (k == "arrowleft" || k == "left" || k == "a")
         return kLeft;
-    if (k == "arrowright" || k == "right" || k == "e")
+    if (k == "arrowright" || k == "right" || k == "d")
         return kRight;
     if (k == "q")
         return kStrafeL;
-    if (k == "d")
+    if (k == "e")
         return kStrafeR;
     if (k == "control" || k == "ctrl" || k == "left ctrl" ||
         k == "right ctrl")

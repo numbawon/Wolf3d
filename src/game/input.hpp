@@ -2,10 +2,11 @@
 //
 // Keymap (1992 base + the accepted modernizations):
 // move: ArrowUp or w/z (forward), ArrowDown or s (backward);
-// turn: ArrowLeft or a, ArrowRight or e (1992 arrows turn);
-// strafe: q (left), d (right) — dedicated keys, the superset of the
-// 1992 Shift-strafe (q/d held suppress turning, as the 1992 strafe
-// button does); run: Ctrl held (1992 bt_run) doubles the move scale;
+// turn: ArrowLeft or a, ArrowRight or d (1992: the letters turn, the
+// Q/E pair strafes);
+// strafe: q (left), e (right) — the superset of the 1992 Shift-strafe
+// (q/e held suppress turning, as the 1992 strafe button does);
+// run: Ctrl held (1992 bt_run) doubles the move scale;
 // one-shot (key-down events only): f = shoot, space = activate.
 // Relative mouse: accumulated x motion feeds SimInput.mouse_turn
 // (the 1992 controlx contribution; sign = turn direction); while

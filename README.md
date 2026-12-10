@@ -71,8 +71,8 @@ to play *Spear of Destiny* (reads the `m1/` subdirectory).
 | Action | Keys |
 |---|---|
 | Move forward / back | `Up`/`W`/`Z` , `Down`/`S` |
-| Turn left / right | `Left`/`A` , `Right`/`E` |
-| Strafe left / right | `Q` / `D` — holding one moves sideways and suppresses turning (the 1992 strafe-button semantics: no simultaneous turn + strafe) |
+| Turn left / right | `Left`/`A`, `Right`/`D` |
+| Strafe left / right | `Q` / `E` — holding one moves sideways and suppresses turning (the 1992 strafe-button semantics: no simultaneous turn + strafe) |
 | Run (doubles move speed, 1992 `bt_run`) | hold `Ctrl` |
 | Shoot | `F` or left mouse button |
 | Activate (doors, switches, …) | `Space` |

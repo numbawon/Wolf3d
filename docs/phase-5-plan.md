@@ -298,6 +298,56 @@ Status: IN PROGRESS on branch phase-5-ui-hud.
   clean/banded run-to-run — driver transient, matches the 2026-11-17
   note), so the evidence frames were re-captured with a programmatic
   band check until clean. All 7 suites green (13183 checks).
+- BUGFIX (pre-WS7, 2026-12-09, #6): 1992 door panel model — the
+  playtest build drew the panel where the ray crossed the door cell's
+  CENTER line, a JS-reference artifact. Re-derived from the id source
+  (WL_DR_A.ASM vertdoor/horizdoor + HitVertDoor/HitHorizDoor,
+  WL_DRAW.C): the door tile is tested at the map-line crossing that
+  ENTERS the door cell (the door plane, coplanar with the adjacent wall
+  faces — rfx == 1 / rfy == 1 marks that crossing), and both the test
+  and the draw use the ray's MIDPOINT — half a tile ahead of that
+  crossing (the original sets the hit intercepts to (mid, tilecenter)
+  and CalcHeight runs there). The along-door coordinate of the midpoint
+  must (a) still lie inside the tile — the original's high-word compare
+  (outside, the ray hit the door cell's side first -> continue tracing)
+  — and (b) be past the panel's leading edge (mid >= doorposition; the
+  panel spans [doorposition, 65536) of the tile, texture pinned to the
+  leading edge, tx = mid - doorposition). The draw advances the DDA
+  distance half an x tile (t += 0.5/dx). The shipped maps wall off every
+  door cell along its door axis, so the cell is only ever entered
+  through the door plane. Evidence: 4-scene E1M1 matrix (door 1 at
+  (32,57): oblique + front x closed/open, scratch doorview) — the closed
+  panel is the full framed door (handle, lock plate), the open doorway
+  is see-through to the far room, the frame persists (see #7);
+  deterministic --pose re-capture. All 7 suites green (13183 checks).
+- BUGFIX (pre-WS7, 2026-12-09, #7): user playtest vs the original —
+  opening a door left a bare wall gap; the original keeps the door
+  edge/frame visible in the opening. Root cause: the 2026-12-07
+  camera-fidelity change, item (c) above, removed the JS reference's
+  side-frame branch as a "reference artifact", leaving the door cell's
+  jamb faces as plain wall texture. The 1992 mechanism that actually
+  draws the frame is in HitVertWall/HitHorizWall (WL_DRAW.C:521-527 /
+  593-599): a wall face with the 0x40 "door wall" bit draws the static
+  door frame/recess texture (DOORWALL+3 = 101 on NS jambs, DOORWALL+2 =
+  100 on EW jambs) instead of the plain wall. The shipped maps leave the
+  0x40 bit clear on jamb walls, so the renderer discriminates the jamb
+  by map adjacency: a wall face is a jamb iff the tile on the far side
+  of that face is a door cell (90-101) — verified over all 81 shipped
+  maps: it selects exactly the jamb faces of every door cell (the door
+  plane itself is an open crossing, not a wall face, so no false
+  positives). Implemented in the build_columns wall branches (frame.cpp)
+  with a map0() far-side lookup. Evidence: the same 4-scene matrix —
+  closed door shows thin frame edges at the opening (edge-on jamb
+  slivers); open door shows the frame texture (recess + bolts + black
+  band + framed strip) receding along the tunnel sides with the far
+  room visible through the opening (vision-verified, A-D). All 7 suites
+  green (13183 checks).
+- BUGFIX (pre-WS7, 2026-12-09, #8): user playtest vs the original —
+  right turn and right strafe were swapped (E turned, D strafed). The
+  original's mapping (the 1992 Q/E strafe pairing, letters turn): D =
+  right turn, E = right strafe. Fix: the input.cpp default table, the
+  --script harness key_mask (main.cpp), test_input_keymap pinning, and
+  the README controls table. All 7 suites green (13183 checks).
 - NEXT: WS7 — HUD: face/counters/keys/level name/message line drawn
   on-frame (scaled by res_scale); sim event queue feeding messages.
 Decisions confirmed by user 2026-11-14: 1, 4, 5 as

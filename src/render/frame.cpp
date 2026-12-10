@@ -202,6 +202,19 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                 if (rfx == 1 - wall_shift) {
                     // NS wall
                     texture_index = 2 * static_cast<int>(m0) - 1;
+                    // 1992 door frame (HitVertWall, WL_DRAW.C:521-527): a
+                    // wall face bordering a door cell is a door jamb — it
+                    // draws the static door frame/recess texture (DOORWALL+3
+                    // = 101) instead of the plain wall, so the opening keeps
+                    // its visible frame once the panel slides away. The
+                    // 1992 source marks the jamb in the wall tile's 0x40 bit;
+                    // the shipped maps leave jamb walls plain, so the door
+                    // cell on the face's far side is the discriminator
+                    // (verified over all 81 shipped maps: it selects exactly
+                    // the jamb faces of every door cell).
+                    const std::uint16_t adj = map0(cx - stepx, cy);
+                    if (adj >= 90 && adj <= 101)
+                        texture_index = 101;  // DOORWALL+3
                     // fix texture orientation depending on ray direction
                     // (exactly the original's (yintercept>>4)&0xfc0 with
                     // the mirror for xtilestep < 0 — see the key below)
@@ -222,6 +235,12 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                 } else {
                     // EW wall
                     texture_index = 2 * static_cast<int>(m0) - 2;
+                    // 1992 door frame (HitHorizWall, WL_DRAW.C:593-599):
+                    // the EW jamb draws DOORWALL+2 = 100 (see the NS branch
+                    // above for the mechanism).
+                    const std::uint16_t adj = map0(cx, cy - stepy);
+                    if (adj >= 90 && adj <= 101)
+                        texture_index = 100;  // DOORWALL+2
                     // fix texture orientation depending on ray direction
                     tx = stepx * stepy < 0 ? 1 - rfx : rfx;
                     hit_side = wall_shift == 0 ? 0 : -1;
@@ -239,28 +258,47 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
             } else if (m0 <= 101) {
                 // hit a door
                 const double door_shift = f.door_shift[static_cast<std::size_t>(cy) * 64 + cx];
+                // 1992 door model (WL_DR_A.ASM horizdoor/vertdoor +
+                // HitHorizDoor/HitVertDoor, WL_DRAW.C): the door tile is
+                // tested at the map-line crossing that ENTERS the door
+                // cell (the door plane, coplanar with the adjacent wall
+                // faces); the test and the draw both use the ray's
+                // MIDPOINT — half a tile ahead of that crossing, i.e. at
+                // the door cell's center (the original sets the hit
+                // intercepts to (mid, tilecenter) and CalcHeight runs at
+                // that point). The along-door coordinate of the midpoint
+                // must (a) still lie inside the tile — the original's
+                // high-word compare (mid outside the tile: the ray hit
+                // the door cell's side first -> continue tracing) — and
+                // (b) be past the panel's leading edge (mid >=
+                // doorposition: the panel spans [doorposition, 65536)
+                // of the tile, texture pinned to the leading edge).
                 if (m0 % 2 == 0) {
-                    // NS door: central line at x = cx + 0.5
-                    if (rfx >= .5 && (rfx - .5) * dy < rfy * dx) {
-                        // ray crosses the central line within the tile
-                        const double dt = (rfx - .5) / dx;
-                        t += dt;
-                        rfy -= dt * dy;
-                        rfx = .5;
-                        tx = stepy > 0 ? 1 - rfy : rfy;
-                        tx -= door_shift;
-                        if (tx >= 0) {
-                            // door is closed at the crossing: draw it
+                    // NS door (even m0, HitVertDoor): the door plane is
+                    // the x entry edge of this door cell; the along-door
+                    // coordinate is y. rfx == 1 marks that the last move
+                    // crossed an x boundary into this cell.
+                    if (rfx == 1) {
+                        // along-door coordinate of the crossing, within
+                        // the tile (0 <= yfrac < 1)
+                        const double yfrac = stepy > 0 ? 1 - rfy : rfy;
+                        // midpoint: yfrac + half the signed y drift per
+                        // x tile (ystep = stepy*dy/dx in tile units)
+                        const double mid = yfrac + stepy * dy / (2 * dx);
+                        if (mid >= 0 && mid < 1 && mid >= door_shift) {
+                            // the panel covers the midpoint: draw it at
+                            // the midpoint (the cell center) — advance
+                            // the DDA distance to the midpoint (half an
+                            // x tile ahead along the ray).
+                            t += 0.5 / dx;
                             hit_side = 2;
                             hit_tile = m0;
-                            // key: (yintercept - doorposition)>>4 & 0xfc0
-                            const int64_t yhit =
-                                (stepy > 0 ? cy + 1 : cy) * 65536 -
-                                static_cast<int64_t>(std::llround(
-                                    (stepy > 0 ? rfy : -rfy) * 65536.0)) -
-                                static_cast<int64_t>(std::llround(
-                                    door_shift * 65536.0));
-                            hit_texcol = static_cast<int>((yhit >> 10) & 63);
+                            tx = mid - door_shift;
+                            // key: (midpoint - doorposition) >> 10 — the
+                            // original's (yintercept - doorposition) >> 4
+                            // & 0xfc0, column-aligned.
+                            hit_texcol =
+                                static_cast<int>(std::floor(tx * 64.0)) & 63;
                             switch (m0) {
                             case 90: texture_index = 99; break;
                             case 92: texture_index = 105; break;
@@ -271,32 +309,28 @@ void build_columns(Frame& f, const Simulation& sim, std::uint32_t scale) {
                             break;
                         }
                     }
-                    // Otherwise the door is open at the crossing (or the
-                    // central line lies outside this tile): the ray passes
-                    // through the door tile (the original's continuevert —
-                    // the door frames are ordinary adjacent wall tiles in
-                    // the original maps, not drawn by the door tile).
+                    // Otherwise the ray passes through the door cell: the
+                    // door is open at the midpoint, or the midpoint lies
+                    // outside the tile (the original's continuevert side
+                    // hit: the door cell's side wall is hit next, the
+                    // DDA continues below). The shipped maps wall off
+                    // every door cell along its door axis, so the cell
+                    // is only ever entered through the door plane.
                 } else {
-                    // EW door: central line at y = cy + 0.5
-                    if (rfy >= .5 && (rfy - .5) * dx < rfx * dy) {
-                        // ray crosses the central line within the tile
-                        const double dt = (rfy - .5) / dy;
-                        t += dt;
-                        rfx -= dt * dx;
-                        rfy = .5;
-                        tx = stepx > 0 ? 1 - rfx : rfx;
-                        tx -= door_shift;
-                        if (tx >= 0) {
-                            // door is closed at the crossing: draw it
+                    // EW door (odd m0, HitHorizDoor): the door plane is
+                    // the y entry edge of this door cell; the along-door
+                    // coordinate is x. rfy == 1 marks the y crossing
+                    // into this cell.
+                    if (rfy == 1) {
+                        const double xfrac = stepx > 0 ? 1 - rfx : rfx;
+                        const double mid = xfrac + stepx * dx / (2 * dy);
+                        if (mid >= 0 && mid < 1 && mid >= door_shift) {
+                            t += 0.5 / dy;
                             hit_side = 2;
                             hit_tile = m0;
-                            const int64_t xhit =
-                                (stepx > 0 ? cx + 1 : cx) * 65536 -
-                                static_cast<int64_t>(std::llround(
-                                    (stepx > 0 ? rfx : -rfx) * 65536.0)) -
-                                static_cast<int64_t>(std::llround(
-                                    door_shift * 65536.0));
-                            hit_texcol = static_cast<int>((xhit >> 10) & 63);
+                            tx = mid - door_shift;
+                            hit_texcol =
+                                static_cast<int>(std::floor(tx * 64.0)) & 63;
                             switch (m0) {
                             case 91: texture_index = 98; break;
                             case 93: texture_index = 104; break;

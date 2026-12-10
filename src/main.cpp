@@ -326,7 +326,8 @@ struct Script {
     std::vector<std::uint8_t> held{};  // bitmask of held movement keys
     std::size_t ticks = 0;
 
-    // 1992 keymap: arrows + z/s move/turn; q/d strafe; Ctrl run.
+    // 1992 keymap (mirrors the live keymap in input.cpp): arrows turn,
+    // z/s move, d turns right, q/e strafe; Ctrl run.
     static std::uint8_t key_mask(const std::string& k) {
         if (k == "ArrowUp" || k == "z")
             return kFwd;
@@ -334,11 +335,11 @@ struct Script {
             return kBwd;
         if (k == "ArrowLeft")
             return kLeft;
-        if (k == "ArrowRight")
+        if (k == "ArrowRight" || k == "d")
             return kRight;
         if (k == "q")
             return kStrafeL;
-        if (k == "d")
+        if (k == "e")
             return kStrafeR;
         if (k == "Ctrl" || k == "ctrl" || k == "control")
             return kRun;

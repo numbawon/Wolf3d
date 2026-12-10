@@ -589,9 +589,9 @@ static void test_input_keymap() {
     CHECK_EQ(movement_key_mask("ArrowLeft"), kLeft);
     CHECK_EQ(movement_key_mask("a"), kLeft);
     CHECK_EQ(movement_key_mask("ArrowRight"), kRight);
-    CHECK_EQ(movement_key_mask("e"), kRight);
+    CHECK_EQ(movement_key_mask("d"), kRight);
     CHECK_EQ(movement_key_mask("q"), kStrafeL);
-    CHECK_EQ(movement_key_mask("d"), kStrafeR);
+    CHECK_EQ(movement_key_mask("e"), kStrafeR);
     // Ctrl is a held run key (1992 bt_run), not a one-shot event.
     CHECK_EQ(movement_key_mask("control"), kRun);
     CHECK_EQ(movement_key_mask("ctrl"), kRun);
@@ -615,10 +615,10 @@ static void test_input_keymap() {
     CHECK_EQ(movement_key_mask("W"), kFwd);
     CHECK_EQ(movement_key_mask("A"), kLeft);
     CHECK_EQ(movement_key_mask("S"), kBwd);
-    CHECK_EQ(movement_key_mask("D"), kStrafeR);
+    CHECK_EQ(movement_key_mask("D"), kRight);
     CHECK_EQ(movement_key_mask("Q"), kStrafeL);
     CHECK_EQ(movement_key_mask("Z"), kFwd);
-    CHECK_EQ(movement_key_mask("E"), kRight);
+    CHECK_EQ(movement_key_mask("E"), kStrafeR);
     CHECK_EQ(movement_key_mask("Left Ctrl"), kRun);
     CHECK_EQ(movement_key_mask("Right Ctrl"), kRun);
     CHECK_EQ(one_shot_event("F"), 1);
