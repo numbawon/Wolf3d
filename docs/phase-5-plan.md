@@ -907,6 +907,136 @@ Rebind UI (Controls section of options, full-res modern):
      mapping hardcoded; per-button rebinds stay P6).
 7. HUD: face/counters/keys/level name/message line drawn on-frame (scaled
    by res_scale); sim event queue feeding messages + SFX.
+   KICKOFF NOTES (WS7b, 2026-12-11 — recon against the 1992 id release
+   source in scratch/w3d_ref/idsrc; see the DONE entries for evidence):
+   - SCOPE (user decision PENDING on order; proceeding with the
+     recommendation, HUD first, enemy AI directly after):
+     (a) the authentic status bar (original 1992 layout), res_scale-scaled;
+     (b) the message line (plan inventory item);
+     (c) the 1992 enemy AI: state machine (stand/patrol/pain/shoot/chase/
+         die), 8-direction tile movement (TryWalk + door wait), chase/
+         dodge/path direction selection, sight (CheckSight/CheckLine/
+         SightPlayer/FirstSighting), enemy T_Shoot/T_Bite, DamageActor
+         (double damage on un-alerted, pain states), and the 1992 door
+         model (areas + 300-tick hold-open) that the AI depends on.
+   - STATUS BAR LAYOUT (idsrc WL_AGENT.C StatusDrawPic/DrawFace/
+     LatchNumber/Draw*: x in 8x8 TILE units, y in PIXELS from the bar
+     top; the bar = STATUSBARPIC (chunk 86) 320x40 at rows 160..199):
+       level  LatchNumber(2,16,w2,mapon+1)   score  (6,16,w6)
+       lives  (14,16,w1)                     health (21,16,w3)
+       ammo   (27,16,w2)                     weapon (32,8, 91+weapon)
+       gold key (30,4), silver key (30,20): 96/97 held else NOKEY 95
+       face   (17,4): health>0 -> 109+3*((100-health)/16)+faceframe
+                     (faceframe 0/1, 1992 UpdateFace); health==0 ->
+                     FACE8APIC 130; chaingun pickup -> GOTGATLINGPIC 131.
+       LatchNumber: right-justify in width with N_BLANKPIC (98) pads,
+       digits N_0..N_9 = chunks 99..108, left-clip overflow.
+     Chunk indices from idsrc GFXV_WL6.H (base VGAGRAPH, 132 pics —
+     matches the P5.1 pictable golden). PLAN CORRECTIONS (fidelity):
+     (1) the original draws the 2-digit LEVEL NUMBER, not a level name
+         (in-game text names live on the intro screen, WS8);
+     (2) the original has NO gold counter (score instead; the plan
+         inventory's "gold" is subsumed by the score formula);
+     (3) the 1992 BASE game has NO in-game text message line at all
+         (no message code anywhere in the release source; locked door =
+         NOWAYSND, pickups = sound only). The plan inventory (user-
+         confirmed 2026-11-14) keeps the message line: implement it in
+         the Spear-era style (white font, bottom of the 3D view, above
+         the bar), fed by the sim's existing Message events, ~200-tick
+         (2.9 s) display, new message replaces old; note it as a
+         plan-approved base-game addition.
+   - HUD IMPLEMENTATION: pure C++ compositor (src/render/hud.*),
+     testable headless — composes the (320*S x 40*S) bar and the
+     (320*S x 10*S) message strip into RGBA buffers from pre-expanded
+     VGAGRAPH tiles (kVgaGamepal), nearest-upscaled by S (pixel (x,y) =
+     tile pixel (x/S, y/S)); the renderer uploads the buffers into the
+     internal image after the 3D pass (vkCmdCopyBufferToImage; internal
+     image gains TRANSFER_DST usage) before the window blit. No new
+     compute pass (avoids the ARM64 driver quirks; CPU cost is trivial).
+     --no-hud CLI flag (run-only): the S=1 pixel-diff baseline vs the
+     JS reference stays valid (the reference has no bar); default ON in
+     the Game scene. HUD state = sim PlayerState + RunState + the
+     app-side message (text, ticks remaining, decremented per sim tick).
+   - ENEMY AI (1992, idsrc id_wl_state.c / id_WL_ACT2.C / id_WL_ACT1.C /
+     WL_PLAY.C / WL_GAME.C — the derivation reference for the port):
+     * dirtype order: EAST=0, northeast, north, northwest, west,
+       southwest, south, southeast, nodir=8 (the 1992 enum is NOT
+       N/E/S/W order); opposite[] and the diagonal[][] lookup table are
+       in id_wl_state.c. Enemy map dir offsets: 0=E 1=N 2=W 3=S
+       (dirtype = offset*2), matching our classify_actor (m1-band)%4.
+     * State machine (DoActor, WL_PLAY.C): ticcount==0 states run
+       think every tick (stand: T_Stand=SightPlayer); timed states
+       decrement, on exit run state->action, advance to ->next (tictime
+       0 = immediately think). Per class (id_WL_ACT2.C): stand
+       (tictime 0), path1..4 (20/15/20/15 + 5-tick rests, T_Path),
+       pain/pain1 (10 tics -> chase; picked by hitpoints parity),
+       shoot1..3 (T_Shoot on frame 2; SS fires 3 shots in 9 frames),
+       chase1..4 (10/8/10/8 + 3-tick rests, T_Chase or T_DogChase),
+       die1..N (A_DeathScream at die1 exit — WS7a already carries the
+       scream delay; merge the die frames into the state machine).
+     * Spawn (WL_GAME.C dispatch + id_WL_ACT2.C): stand band (offsets
+       0-3) vs patrol band (4-7); patrol spawns moved ONE tile in the
+       facing direction; speed SPDPATROL=512 (dog SPDDOG=1500);
+       difficulty-gated bands (hard-only 180+ / medium-only 144+ fall
+       through); floor value 106 = AMBUSHTILE -> FL_AMBUSH (stands put,
+       area taken from a neighbor). Bosses 160/178/179/196/197/214/215
+       (base: chase+shoot states exist; specials like the death cam and
+       Gift/Fat projectiles stay documented debt).
+     * FirstSighting: per-class sight sound (HALTSND/SPIONSND/
+       SCHUTZADSND/DOGBARKSND; mutant silent) + chase state + speed
+       x3/x5/x4/x2/x3 + FL_ATTACKMODE|FL_FIRSTATTACK; SightPlayer:
+       reaction delay guard 1+rnd/4, officer 2, mutant 1+rnd/6,
+       SS 1+rnd/6, dog 1+rnd/8; area gate + madenoise (true while the
+       player fired this tick) + ambush.
+     * Movement: 8-dir tile walk; TryWalk checks the actorat grid
+       (CHECKDIAG/CHECKSIDE; dogs check the diagonal cell only) and
+       doors (opens the door, waits for dr_open, distance=-doornum-1);
+       SelectChaseDir (toward player, no turnaround on first try),
+       SelectDodgeDir (5 candidate dirs, randomize, turnaround last),
+       SelectPathDir (MAPSPOT(x,y,1)-90 = arrow 0..7, i.e. the SECOND
+       map plane holds the patrol arrows); MoveObj backs out of the
+       player's MINACTORDIST box; speed*tics budget while-loop with
+       tile-center snap at each goal.
+     * Sight: CheckSight (MINSIGHT=0x18000 proximity = automatic; dir
+       half-plane check; CheckLine = the 1992 tile DDA with
+       doorposition leading-edge test — needs the 1992 door model).
+     * Combat: T_Chase attacks with chance 300 at <=1 tile (or
+       (tics<<4)/dist) when CheckLine; T_Shoot: dist=Chebyshev, SS
+       dist*2/3, hitchance = 256-16*dist (visible) / 256-8*dist
+       (hidden) walk, 160-... when the player runs (thrustspeed>=
+       RUNSPEED=6000); damage rnd/4 (<2), rnd/8 (<4), rnd/16 (else);
+       per-class fire sound; dog T_Bite (<=1.5-cell box, chance 180,
+       rnd/16). FL_VISABLE approximated by the sim-side on-screen test
+       (the 1992 flag is set by the renderer's draw pass — document).
+     * DOOR MODEL (idsrc id_WL_ACT1.C — prerequisite for the AI):
+       actions closed/opening/open/closing; doorposition 0..0xffff
+       sliding tics<<10 (64 ticks to open, 64 to close); OPENTICS=300
+       hold-open then CloseDoor (refuses while an actor box overlaps
+       the door line; re-opens if something is inside while closing);
+       areas: plane1 floor value - AREATILE(107) = area 0..36,
+       doors increment/decrement areaconnect[37][37] at first-open /
+       full-close, ConnectAreas BFS from the player's area recomputed
+       on every transition; OPENDOORSND/CLOSEDOORSND only in connected
+       areas. USER-VISIBLE CHANGE: doors now auto-close ~4.3 s after
+       opening (the current model leaves them open) — the 1992
+       behavior; door SFX timing and the renderer's door shift
+       (DoorTimer.t -> doorposition/0xffff) follow the new model.
+     * Player damage: TakeDamage (gd_baby points>>2; health 0 = death
+       event + freeze — the death screen is WS8); face/health redraw
+       via the HUD (app-side, event-driven).
+     * Determinism: US_RndT draws in the 1992 call order (SightPlayer
+       delay draws, T_Chase chance draw, T_Shoot hit/damage draws,
+       SelectDodge/Chase randomize draws) — same fixed-seed table the
+       sim already uses; tick order: player first (the 1992 actor list
+       starts with the player), then actors in spawn order, doors
+       before actors (MoveDoors precedes DoActor in PlayLoop — note:
+       our current order is doors-then-player; reconcile and pin).
+     * Acceptance: per-tick goldens (state transitions, direction
+       selection with a fixed seed, sight/door/area cases, bite and
+       shoot damage, door position/area timeline), a scripted E1M1
+       matrix (guard sight/chase/door-open/shoot; dog bite) verified by
+       eye on PNG conversions, all 7 suites green, README + skill
+       updated in the same commits as any flag/keymap change.
 8. Screens: level intro, score, death, episode end, high scores (persist).
 9. Rebind UI: action list, capture state, conflict rules, reset, persist.
 10. Polish within scope: F12 screenshot (stb_image_write), difficulty
