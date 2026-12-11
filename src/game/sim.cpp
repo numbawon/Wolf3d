@@ -224,6 +224,18 @@ void Simulation::emit(Event::Type type, int sfxIndex, double wx, double wy) {
     events_.push_back(std::move(e));
 }
 
+// WS7b: a Message event carrying the text for the status-bar message
+// line (plan-approved addition — the 1992 base game has no in-game
+// text; the style follows the Spear-era message line).
+void Simulation::emit_message(const std::string& text, double wx, double wy) {
+    Event e;
+    e.type = Event::Message;
+    e.text = text;
+    e.wx = wx;
+    e.wy = wy;
+    events_.push_back(std::move(e));
+}
+
 // ------------------------------------------------------------- actors
 
 void Simulation::update_actors() {
@@ -516,6 +528,32 @@ void Simulation::clip_move(std::int32_t xmove, std::int32_t ymove) {
 
 // ------------------------------------------------------------- things
 
+// WS7b: message-line text for a successfully picked-up bonus (Spear-era
+// style; the 1992 base game is silent on pickups — see the WS7b plan
+// notes). "" = no message.
+namespace {
+const char* bonus_message(Bonus b) {
+    switch (b) {
+        case Bonus::kFirstAid:   return "First aid kit";
+        case Bonus::kKey1:       return "Gold key";
+        case Bonus::kKey2:       return "Silver key";
+        case Bonus::kCross:      return "Cross";
+        case Bonus::kChalice:    return "Chalice";
+        case Bonus::kBible:      return "Bible";
+        case Bonus::kCrown:      return "Crown";
+        case Bonus::kClip:
+        case Bonus::kClip2:      return "Ammo";
+        case Bonus::kMachinegun: return "Machine gun";
+        case Bonus::kChaingun:   return "Chaingun";
+        case Bonus::kFood:       return "Food";
+        case Bonus::kFullHeal:   return "Power pill";
+        case Bonus::kAlpo:       return "Alpo";
+        case Bonus::kGibs:       return "Gibs";
+        default:                 return "";
+    }
+}
+}  // namespace
+
 // 1992 GetBonus (idsrc WL_AGENT.C), dispatching on the actor's OWN
 // bonus field (a dropped clip2 carries kClip2 although it renders as
 // the clip sprite). Items whose effect cannot be applied STAY (early
@@ -605,6 +643,11 @@ void Simulation::get_bonus(Actor& a) {
         default:
             return;  // no bonus: the item is inert
     }
+    // WS7b: message line (successful pickups only — the 1992
+    // early-return cases, full health/ammo, stay silent).
+    const char* msg = bonus_message(a.bonus);
+    if (*msg)
+        emit_message(msg, wx, wy);
     a.removed = true;  // 1992: check->shapenum = -1
 }
 
@@ -710,6 +753,10 @@ void Simulation::update_attack(bool fire_held) {
                 }
                 gun_attack();
                 player_.ammo -= 1;
+                if (player_.ammo == 0)
+                    // WS7b: one-shot transition message (base game:
+                    // the weapon silently falls back to the knife).
+                    emit_message("Out of ammo", x(), y());
                 break;
             case 2:  // knife strike
                 knife_attack();
@@ -999,10 +1046,18 @@ void Simulation::do_activate() {
     }
     if (90 <= m0 && m0 <= 101) {
         // door
-        if ((m0 == 92 || m0 == 93) && !gold_key())
+        if ((m0 == 92 || m0 == 93) && !gold_key()) {
+            // 1992 OperateDoor (idsrc id_WL_ACT1.C): locked doors play
+            // NOWAYSND. WS7b: message-line text (base game has none).
+            emit(Event::SfxSound, kNoWay, x(), y());
+            emit_message("That door is locked", x(), y());
             return;
-        if ((m0 == 94 || m0 == 95) && !silver_key())
+        }
+        if ((m0 == 94 || m0 == 95) && !silver_key()) {
+            emit(Event::SfxSound, kNoWay, x(), y());
+            emit_message("That door is locked", x(), y());
             return;
+        }
         const bool has_timer = std::any_of(door_timers_.begin(), door_timers_.end(),
                                            [&](const DoorTimer& t) {
                                                return t.x == cx && t.y == cy;

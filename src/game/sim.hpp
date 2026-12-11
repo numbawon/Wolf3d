@@ -293,6 +293,7 @@ private:
     std::array<bool, w3d::kMapPlaneCells> door_cell_{};
 
     void emit(Event::Type type, int sfxIndex, double wx, double wy);
+    void emit_message(const std::string& text, double wx, double wy);
     void control_movement(const SimInput& in);
     void thrust(int angle, std::int32_t speed);
     bool try_move() const;
