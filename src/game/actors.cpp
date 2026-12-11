@@ -3,6 +3,9 @@
 
 #include <algorithm>
 
+#include "game/sim.hpp"      // Difficulty, kWpMachinegun (data fns)
+#include "game/sndnames.hpp"  // 1992 soundnames (death screams)
+
 namespace w3d::game {
 namespace {
 
@@ -30,9 +33,35 @@ const std::uint16_t kBlockingProps[] = {
     24, 25, 26, 28, 30, 31, 33, 34, 35, 36, 39, 40, 41, 45, 58, 59, 60, 62,
     63, 68, 69};
 
-// Collectible prop values (reference game.js collectible list).
+// Collectible prop values (1992 idsrc id_WL_ACT1.C statinfo: the bo_
+// items at map values 29, 43, 44, 47-57, 61 — WS7a added 57/61, both
+// gibs).
 const std::uint16_t kCollectibleProps[] = {
-    29, 43, 44, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56};
+    29, 43, 44, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 61};
+
+// 1992 statinfo (idsrc id_WL_ACT1.C): map value -> bo_ item. The statinfo
+// index is (map value - 23) and each entry's picnum is the SPR_STAT_N
+// sprite; only the bo_ entries matter here.
+Bonus bonus_for(std::uint16_t m1) {
+    switch (m1) {
+        case 29: return Bonus::kAlpo;        // bad food (+4 hp)
+        case 43: return Bonus::kKey1;        // gold key
+        case 44: return Bonus::kKey2;        // silver key
+        case 47: return Bonus::kFood;        // good food (+10 hp)
+        case 48: return Bonus::kFirstAid;    // first aid (+25 hp)
+        case 49: return Bonus::kClip;        // clip (+8 ammo)
+        case 50: return Bonus::kMachinegun;
+        case 51: return Bonus::kChaingun;
+        case 52: return Bonus::kCross;       // treasure (+100)
+        case 53: return Bonus::kChalice;     // treasure (+500)
+        case 54: return Bonus::kBible;       // treasure (+1000)
+        case 55: return Bonus::kCrown;       // treasure (+5000)
+        case 56: return Bonus::kFullHeal;    // full heal (+ extra man)
+        case 57:
+        case 61: return Bonus::kGibs;        // gibs (+1 hp, only when hp <= 10)
+        default: return Bonus::kNone;
+    }
+}
 
 struct BossDef {
     std::uint16_t m1;
@@ -65,6 +94,7 @@ ActorDef make_prop(std::uint16_t m1) {
                                 std::end(kCollectibleProps),
                                 [&](std::uint16_t c) { return c == m1; });
     d.treasure = 52 <= m1 && m1 <= 56;  // m1 52-56 -> sprites 31-35
+    d.bonus = bonus_for(m1);            // 1992 bo_ item (WS7a)
     return d;
 }
 
@@ -189,6 +219,137 @@ std::uint8_t actor_direction(std::uint16_t m1) {
 bool actor_is_spawnable_enemy(std::uint16_t m1) {
     const auto& d = classify_actor(m1);
     return d.kind == ActorKind::kEnemy || d.kind == ActorKind::kBoss;
+}
+
+// ------------------------------------------------------------------ 1992
+
+// Starting hit points (idsrc id_WL_ACT2.C starthitpoints, rows =
+// difficulty gd_recruit/gd_medium/gd_hard). Rows verified against the
+// 1992 id source; our EnemyType order differs from the 1992 obclass
+// order, hence the switch.
+int enemy_hitpoints(EnemyType t, Difficulty d) {
+    struct Row { int r, n, h; };  // recruit / normal(medium) / hard
+    const Row rows[12] = {
+        //          recruit  normal  hard
+        {25,    25,    50},   // kGuard
+        {50,    50,   100},   // kOfficer
+        {100,  100,   200},   // kSS
+        {1,      1,     1},   // kDog
+        {45,    55,    55},   // kZombie
+        {200,  300,   400},   // kFakeHitler
+        {800,  950,  1050},   // kHitler
+        {850,  950,  1050},   // kFettgesicht (1992 fatobj)
+        {850,  950,  1550},   // kSchabbs
+        {850,  950,  1050},   // kGretel
+        {850,  950,  1050},   // kHans (1992 bossobj)
+        {850,  950,  1050},   // kOtto (1992 giftobj)
+    };
+    const int i = static_cast<int>(t);
+    if (i < 0 || i >= 12)
+        return 0;
+    switch (d) {
+        case Difficulty::kRecruit: return rows[i].r;
+        case Difficulty::kHard: return rows[i].h;
+        default: return rows[i].n;
+    }
+}
+
+// Points on kill (idsrc id_WL_STATE.C KillActor GivePoints).
+int enemy_kill_points(EnemyType t) {
+    switch (t) {
+        case EnemyType::kGuard: return 100;
+        case EnemyType::kOfficer: return 400;
+        case EnemyType::kSS: return 500;
+        case EnemyType::kDog: return 200;
+        case EnemyType::kZombie: return 700;
+        case EnemyType::kFakeHitler: return 2000;
+        default: return 5000;  // all bosses
+    }
+}
+
+// Item dropped on kill (idsrc id_WL_STATE.C KillActor PlaceItemType).
+// Note the 1992 obclass names: kHans is the 1992 bossobj (m1 214, the
+// level 8-10 boss — drops the key), kOtto is giftobj (m1 215 — no drop),
+// kFettgesicht is fatobj (m1 179 — no drop).
+Bonus enemy_drop(EnemyType t, int bestweapon) {
+    switch (t) {
+        case EnemyType::kGuard:
+        case EnemyType::kOfficer:
+        case EnemyType::kZombie:
+            return Bonus::kClip2;  // +4 ammo (clip sprite)
+        case EnemyType::kSS:
+            return bestweapon < kWpMachinegun ? Bonus::kMachinegun
+                                              : Bonus::kClip2;
+        case EnemyType::kHans:   // 1992 bossobj
+        case EnemyType::kGretel:
+            return Bonus::kKey1;
+        default:
+            return Bonus::kNone;
+    }
+}
+
+// 1992 die1 state tictime (idsrc id_WL_ACT2.C statetype defs): the
+// death scream is the die1 state's EXIT action, so it fires this many
+// ticks after the kill (DoActor: ticcount -= tics until <= 0).
+int enemy_scream_ticks(EnemyType t) {
+    switch (t) {
+        case EnemyType::kGuard: return 15;
+        case EnemyType::kOfficer: return 11;
+        case EnemyType::kZombie: return 7;
+        case EnemyType::kSS: return 15;
+        case EnemyType::kDog: return 15;
+        case EnemyType::kHans:   // s_bossdie1
+        case EnemyType::kGretel: // s_greteldie1
+            return 15;
+        case EnemyType::kOtto:   // s_giftdie1
+        case EnemyType::kFettgesicht:  // s_fatdie1
+        case EnemyType::kHitler:       // s_hitlerdie1
+            return 1;
+        case EnemyType::kSchabbs:      // s_schabbdie1
+        case EnemyType::kFakeHitler:   // s_fakedie1
+            return 10;
+        default:
+            return 0;
+    }
+}
+
+// Death scream (idsrc id_WL_ACT2.C A_DeathScream, base non-SPEAR).
+// `guard_rnd` indexes the guard's 8-scream table {DS1,DS2,DS3,DS4,DS5,
+// DS7,DS8,DS9} (no DS6). The easter-egg draw (mapon 9 / SoD 18-19:
+// 75 for the five regular classes) is handled by the caller, which
+// performs the draws in 1992 call order.
+int enemy_death_sound(EnemyType t, int guard_rnd) {
+    switch (t) {
+        case EnemyType::kGuard: {
+            static const int snds[8] = {
+                kDeathScream1,  // 29
+                kDeathScream2,  // 22
+                kDeathScream3,  // 25
+                kDeathScream4,  // 73
+                kDeathScream5,  // 74
+                kDeathScream7,  // 76
+                kDeathScream8,  // 77
+                kDeathScream9   // 78
+            };
+            return snds[guard_rnd % 8];
+        }
+        case EnemyType::kOfficer: return kNeinSoVas;    // 67
+        case EnemyType::kSS: return kLeben;             // 56
+        case EnemyType::kDog: return kDogDeath;         // 10
+        case EnemyType::kZombie: return kAhhhg;         // 52
+        case EnemyType::kHans: return kMutti;           // 50 (local)
+        case EnemyType::kSchabbs: return kMeingott;    // 63 (local)
+        case EnemyType::kFakeHitler: return kHitlerha;  // 65 (local)
+        case EnemyType::kHitler: return kEva;           // 54 (local; the
+                                                        // 1992 realHitler
+                                                        // says EVA — 57
+                                                        // SCHEIST is the
+                                                        // MECHA's line)
+        case EnemyType::kGretel: return kMein;          // 83 (local)
+        case EnemyType::kOtto: return kDonner;          // 79 (local)
+        case EnemyType::kFettgesicht: return kRose;     // 84 (local)
+        default: return 0;
+    }
 }
 
 } // namespace w3d::game

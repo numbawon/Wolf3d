@@ -18,7 +18,7 @@ itself.
 | 2 | Headless game simulation (maps, actors, doors, LOS, movement) | done |
 | 3 | Vulkan compute raycaster — **pixel-perfect** vs an independent reference engine | done |
 | 4 | Audio: OPL2 FM chip + IMF sequencer + resampling/positional mixer, bit-exact vs a JS chip reference | done |
-| 5 | UI/HUD, menus, settings, input (kb + gamepad + rebinds), audio device, modern windowing | in progress on `phase-5-ui-hud` (WS1–WS5 done: VGAGRAPH decode, scene/menu skeleton, internal resolution 1x–4x + F11 fullscreen, persistent config + options/pause screens, miniaudio audio device with level music + positional SFX) |
+| 5 | UI/HUD, menus, settings, input (kb + gamepad + rebinds), audio device, modern windowing | in progress on `phase-5-ui-hud` (WS1–WS5 done: VGAGRAPH decode, scene/menu skeleton, internal resolution 1x–4x + F11 fullscreen, persistent config + options/pause screens, miniaudio audio device with level music + positional SFX; WS6 camera/movement fidelity; WS7a combat: 1992 attack states, distance damage, kill points/drops/death screams, bonus pickups, face/extra-man, weapon view sprites) |
 
 The renderer has been verified **pixel-perfect** (0/64000 mismatching pixels
 per frame) against a clean-room JS reimplementation of the original render
@@ -136,9 +136,9 @@ Seven suites, run directly or via `ctest` from `.build\cmake\`:
 | `w3d_scale_tests` | internal-resolution scale math (1/S-th-column ray identity at every scale, sprite scaling, every column written at each scale) |
 | `w3d_window_tests` | F11 fullscreen cycle against the real display (skips when headless) |
 
-At the time of writing (Phase 5, WS6 + pre-WS7 camera/movement fidelity)
-the suites total **13 183 checks**, all green. The suites grow as phases
-land; every phase keeps the previous suites green.
+At the time of writing (Phase 5, WS6 + WS7a combat fidelity) the suites
+total **13 612 checks**, all green. The suites grow as phases land; every
+phase keeps the previous suites green.
 
 ## Tools
 

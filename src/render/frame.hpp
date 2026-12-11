@@ -246,7 +246,7 @@ struct Frame {
     std::uint32_t scale = 1;
 
     double px = 0.5, py = 0.5, pdx = 0.0, pdy = -1.0;
-    std::uint32_t weapon_sprite = 421;  // 421 pistol, 422..425 firing
+    std::uint32_t weapon_sprite = 416;  // weapon view sprite (416 + 5*w + frame)
 
     // Flash event detected this frame by diffing actor state:
     // 0 = none, 1 = yellow (treasure), 2 = white (other pickup), 3 = red
@@ -284,23 +284,25 @@ void effective_palette(const Flash& fl,
 // original's ThreeDRefresh takes one view (viewx/viewy/viewsin/viewcos)
 // from the current player for the whole frame. `prev_snap` is
 // the previous frame's actor snapshot (all-present on the first frame); it
-// drives the flash event detection. `prev_weapon_cooldown` is the previous
-// frame's sim cooldown counter (resolves the last 424 frame of the firing
-// animation, see weapon_sprite). `weapon_shift` is the VSWAP bank offset of
-// the pistol frames (0 for the base bank; -15 for SOD, whose re-packed
-// VSWAP holds the byte-identical pistol at 406..410). `scale` is the
+// drives the flash event detection. `weapon` / `weaponframe` are the sim's
+// current weapon (0..3) and attackinfo animation frame (0..4, 0 = ready) —
+// the weapon view sprite is 416 + 5*w + frame (weapon_view_sprite).
+// `weapon_shift` is the VSWAP bank offset of the weapon frames (0 for the
+// base bank; -15 for SOD, whose re-packed VSWAP holds the byte-identical
+// pistol at 406..410). `scale` is the
 // internal render scale (WS3, 1..4): the DDA runs (320*scale) columns and
 // the wall/sprite geometry is authored in (320*scale, 200*scale) pixel
 // space — at scale 1 every value is exactly the reference 320x200 one.
 void build_frame(Frame& f, const game::Simulation& sim,
                  const std::array<Frame::ActorSnap, kMaxSprites>& prev_snap,
-                 int prev_snap_count, int prev_weapon_cooldown, int weapon_shift,
-                 std::uint32_t scale = 1);
+                 int prev_snap_count, int weapon, int weaponframe,
+                 int weapon_shift, std::uint32_t scale = 1);
 
-// Weapon sprite index from the sim's cooldown counter and the previous
-// frame's counter (reference: 421 at rest; while firing, 421 for six ticks,
-// then 422/423/424 for six ticks each — the Animation over [422,423,424,425]
-// terminates at the last index, so 425 is never shown).
-[[nodiscard]] std::uint32_t weapon_sprite(int cooldown_ticks, int prev_cooldown);
+// 1992 weapon view sprite (renderings verified, scratch w3d_ref): the base
+// is 416 + 5*w — knife 416, pistol 421, MG 426, chaingun 431 — with the
+// attackinfo animation frame (+0..+4, 0 = ready) added. The 1992 plays the
+// frame from attackinfo[weapon][attackframe] each tick (T_Attack), so the
+// sprite tracks the sim's weaponstate exactly.
+[[nodiscard]] std::uint32_t weapon_view_sprite(int weapon, int weaponframe);
 
 }  // namespace w3d::render

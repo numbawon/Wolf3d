@@ -22,6 +22,13 @@ struct Actor {
     std::uint16_t y = 0;
     const ActorDef* def = nullptr;
     std::uint8_t direction = 0;  // N/E/S/W (orientable enemies)
+    // 1992 state (WS7a): current hit points (set by the Simulation from
+    // the difficulty table on construction; 0 for non-enemies) and the
+    // item effect this instance carries (collectibles: the def's bo_
+    // number; kill drops: overridden — a dropped clip2 renders as the
+    // clip sprite but grants +4, the 1992 PlaceItemType model).
+    int hitpoints = 0;
+    Bonus bonus = Bonus::kNone;
     // state
     bool alive = true;    // enemies: false once shot
     bool removed = false; // collected things leave the list
@@ -32,6 +39,9 @@ struct Actor {
     std::uint8_t anim_frame = 0;
     std::uint8_t anim_timer = 0;
     bool anim_loop = false;
+    // WS7a: ticks remaining until the death scream (1992 die1 state
+    // tictime); -1 = already screamed / none pending.
+    int scream_ticks = -1;
     // current rendered sprite (main sprite or animation frame)
     std::uint16_t sprite = 0;
 

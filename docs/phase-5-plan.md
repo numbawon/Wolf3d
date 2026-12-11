@@ -348,8 +348,47 @@ Status: IN PROGRESS on branch phase-5-ui-hud.
   right turn, E = right strafe. Fix: the input.cpp default table, the
   --script harness key_mask (main.cpp), test_input_keymap pinning, and
   the README controls table. All 7 suites green (13183 checks).
-- NEXT: WS7 — HUD: face/counters/keys/level name/message line drawn
+- WS7a (2026-12-10/11): the 1992 combat core in the sim (authority:
+  the 1992 id source in scratch w3d_ref/idsrc — WL_AGENT.C T_Attack/
+  GetBonus/face, id_WL_ACT2.C starthitpoints/A_DeathScream,
+  id_ID_US_A.ASM US_RndT; cross-checked against wolf4sdl): a verbatim
+  port of the 1992 attack machine (attackinfo[4][4] — knife
+  {6,0,1}{6,2,2}{6,0,3}{6,-1,4}, pistol {6,0,1}{6,1,2}{6,0,3}{6,-1,4},
+  MG {6,0,1}{6,1,2}{6,3,3}{6,-1,4}, chaingun {6,0,1}{6,1,2}{6,4,3}{6,-1,4};
+  MG/chaingun auto-fire while held, out of ammo forces the knife), the
+  1992 target projection (TransformActor: closest killable on-screen
+  target, shootdelta 32, ACTORSIZE 0x4000, MINDIST 0x5800; wall check
+  against the center ray only, the knife has none at 0x18000),
+  Chebyshev-tile distance damage (d<2: rnd/4, d<4: rnd/6, else miss
+  when rnd/12<d else rnd/6), per-type HP by difficulty, kill points,
+  item drops (appended to the level actors, capped at 256 — our frame
+  buffer, not the 1992's MAXSTATS 400), death screams with the
+  15-tick scream delay and the 5-frame death animation, the map
+  9/18/19 scream easter egg, the 1992 face (109 + 3·hpf + faceframe,
+  dead 130, GOTGATLING suppression cleared by the redraw), extra man
+  (40000 steps, cap 9), GetBonus (1992 item table, sound routing,
+  "item stays on the map" semantics), the wall hit HITWALLSND from
+  ClipMove (previously mis-routed to HALTSND — the guard's
+  first-sighting shout) plus PUSHWALLSND on secret pushwall
+  activation, weapon view sprites 416 + 5·w + attackinfo frame
+  (0 = ready; renderings verified in scratch w3d_ref), and US_RndT
+  (fixed 256-entry table, post-increment index, deterministic).
+  sndnames digimap: the DIE/EVA/GUTENTAG digi entries (18/19/8) were
+  missing. Enemy data lands in actors.{hpp,cpp} (HP rows, kill
+  points, drops, scream ticks, death sounds); the sim Actor gains
+  hitpoints/bonus/scream_ticks. The app frame builder now takes
+  (weapon, weaponframe) from the sim instead of a cooldown heuristic.
+  Evidence: 12 new/rewritten sim tests with tick-level goldens
+  (attack states, 1992_shoot_kills, weapon select/strafe,
+  1992_get_bonus, face/extra-man, enemy data, digimap, wall hit); probes verified
+  kill timing (two shots at d=3, 25-tick fire period), the exactly-
+  two wall-hit events over the 40-tick axis slide, and the gun SFX
+  ids. All 7 suites green (13 612 checks).
+- NEXT: WS7b — HUD: face/counters/keys/level name/message line drawn
   on-frame (scaled by res_scale); sim event queue feeding messages.
+  Enemy AI (chase/shoot/FirstSighting) is still owed — the sim's
+  enemies are static stubs (true of the Phase 2 reference); the
+  1992 combat side is done in WS7a, the enemy side next.
 Decisions confirmed by user 2026-11-14: 1, 4, 5 as
 recommended; 2 REVISED (configurable internal resolution 1x-4x instead of
 320x200-strict); 3 REVISED (keyboard rebind UI in P5 + standard gamepad

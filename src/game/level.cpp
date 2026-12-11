@@ -39,6 +39,7 @@ Level Level::from_map(const w3d::Map& m) {
                 a.y = y;
                 a.def = &d;
                 a.sprite = d.sprite;
+                a.bonus = d.bonus;  // 1992 statinfo item (WS7a)
                 lv.actors.push_back(a);
                 if (d.blocking)
                     lv.blocking[idx] = true;

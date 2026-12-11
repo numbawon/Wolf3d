@@ -98,7 +98,9 @@ Simulation make_sim() {
 Frame build(const Simulation& sim, std::uint32_t scale) {
     Frame f{};
     std::array<Frame::ActorSnap, w3d::render::kMaxSprites> snap{};
-    w3d::render::build_frame(f, sim, snap, 0, 0, 0, scale);
+    // WS7a: build_frame takes the weapon + attack frame (0 knife ready)
+    // instead of the retired cooldown counter.
+    w3d::render::build_frame(f, sim, snap, 0, 0, 0, 0, scale);
     return f;
 }
 

@@ -12,6 +12,10 @@
 //     - "START END KEY ...": movement keys (ArrowUp ArrowDown ArrowLeft
 //       ArrowRight z s q d Ctrl) held on ticks START..END-1;
 //     - "START shoot" / "START activate": one-shot event on tick START;
+//     - "START END shoot" (WS7a): the trigger is HELD on START..END-1
+//       (1992 bt_attack hold: MG/chaingun auto-fire) plus the down edge
+//       at START;
+//     - "START select W" (WS7a, W = 1..4): weapon select on tick START;
 //     - lines starting with '#' are comments.
 //
 // Without a script the window accepts live keyboard + mouse input: left-
@@ -341,10 +345,14 @@ std::string lower_key(const char* k) {
 }
 
 // Deterministic input script (see the file header). Movement keys are held
-// ranges; "shoot"/"activate" are one-shot events.
+// ranges; "shoot"/"activate" are one-shot events. WS7a: "START END shoot"
+// HOLDS the trigger (bt_attack hold: MG/chaingun auto-fire) over the
+// range, and "START select W" (W = 1..4) selects weapon W-1.
 struct Script {
     std::vector<bool> shoot{};
     std::vector<bool> activate{};
+    std::vector<bool> shoot_hold{};  // WS7a: trigger held (auto-fire)
+    std::vector<int> select{};  // WS7a: -1 = none; 0..3 = weapon
     std::vector<std::uint8_t> held{};  // bitmask of held movement keys
     std::size_t ticks = 0;
 
@@ -382,6 +390,8 @@ struct Script {
         in.run = h & kRun;
         in.shoot = shoot[tick];
         in.activate = activate[tick];
+        in.shoot_held = shoot_hold[tick];  // WS7a
+        in.selectweapon = select[tick];  // WS7a
         return in;
     }
 
@@ -395,6 +405,8 @@ struct Script {
         ticks = ticks_;
         shoot.assign(ticks, false);
         activate.assign(ticks, false);
+        shoot_hold.assign(ticks, false);
+        select.assign(ticks, -1);
         held.assign(ticks, 0);
         std::string line;
         while (std::getline(f, line)) {
@@ -415,10 +427,34 @@ struct Script {
             is >> second;
             if (second == "shoot") {
                 shoot[static_cast<std::size_t>(start)] = true;
+                // WS7a: "START END shoot" — a third token (the range end)
+                // makes the trigger HELD over START..END-1 (the 1992
+                // bt_attack hold: MG/chaingun auto-fire).
+                std::string third;
+                if (is >> third) {
+                    bool numeric = !third.empty();
+                    for (char c : third)
+                        if (c < '0' || c > '9')
+                            numeric = false;
+                    if (numeric) {
+                        long end = std::stol(third);
+                        if (end > static_cast<long>(ticks))
+                            end = static_cast<long>(ticks);
+                        for (long t = start; t < end; ++t)
+                            shoot_hold[static_cast<std::size_t>(t)] = true;
+                    }
+                }
                 continue;
             }
             if (second == "activate") {
                 activate[static_cast<std::size_t>(start)] = true;
+                continue;
+            }
+            // WS7a: "START select W" (W = 1..4) -> weapon W-1.
+            if (second == "select") {
+                std::string w;
+                if (is >> w && w.size() == 1 && w[0] >= '1' && w[0] <= '4')
+                    select[static_cast<std::size_t>(start)] = w[0] - '1';
                 continue;
             }
             // START END KEY...: movement keys held on START..END-1.
@@ -610,9 +646,8 @@ int main(int argc, char** argv) {
         Flash flash{};
         std::array<Frame::ActorSnap, w3d::render::kMaxSprites> prev_snap{};
         int prev_snap_count = 0;
-        int prev_weapon_cooldown = 0;
-        // The SOD VSWAP is re-packed: its pistol frames (byte-identical to
-        // the base bank's 421..425) live at 406..410.
+        // The SOD VSWAP is re-packed: the weapon view frames (byte-identical
+        // to the base bank's 416..435) live at 401..420.
         const int weapon_shift = args.sod ? -15 : 0;
         std::array<std::uint32_t, 256> palette{};
         w3d::render::effective_palette(flash, palette);
@@ -630,7 +665,15 @@ int main(int argc, char** argv) {
         bool show_fps = cfg.video.show_fps;
         bool fog_on = cfg.gameplay.fog;
         if (legacy) {
-            Simulation sim(std::move(*opt_level));
+            // WS7a: 1992 run state — difficulty from the config (harness
+            // runs honor the saved value like the scene loop), the level
+            // index and SoD (map 9 / SoD 18-19 scream easter egg).
+            w3d::game::SimContext ctx;
+            ctx.difficulty =
+                static_cast<w3d::game::Difficulty>(cfg.gameplay.difficulty);
+            ctx.map_index = args.level;
+            ctx.sod = args.sod;
+            Simulation sim(std::move(*opt_level), ctx);
         while (!quit) {
             // SDL events (window close, Esc, live keys, relative mouse).
             bool window_open = true;
@@ -664,6 +707,11 @@ int main(int argc, char** argv) {
                     }
                 } else if (!scripted && ev.type == SDL_EVENT_MOUSE_MOTION) {
                     live.on_mouse(ev.motion.xrel);
+                } else if (!scripted && ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                    // WS7a: releasing the trigger ends the bt_attack hold.
+                    if (ev.button.button == SDL_BUTTON_LEFT &&
+                        SDL_GetWindowRelativeMouseMode(window.window()))
+                        live.release_shoot();
                 }
             }
             if (!window_open)
@@ -686,9 +734,8 @@ int main(int argc, char** argv) {
             // unwritten (default h=0 -> flat ceiling/floor across most of
             // the frame).
             w3d::render::build_frame(frame, sim, prev_snap, prev_snap_count,
-                                     prev_weapon_cooldown, weapon_shift,
-                                     renderer.res_scale());
-            prev_weapon_cooldown = sim.weapon_cooldown();
+                                     sim.weapon(), sim.weaponframe(),
+                                     weapon_shift, renderer.res_scale());
             prev_snap = frame.actor_snap;
             prev_snap_count = frame.actor_snap_count;
             w3d::render::update_flash(flash, frame.flash_event);
@@ -771,20 +818,34 @@ int main(int argc, char** argv) {
             live.set_sensitivity(cfg.controls.mouse_sensitivity);
             std::unique_ptr<Simulation> scene_sim;
             int scene_sim_level = -1;
+            // WS7a: the 1992 run/player state carried across level rebuilds
+            // within one run. A NewGame selection resets it (fresh player).
+            w3d::game::SimContext scene_ctx;
+            bool scene_new_run = true;
+            bool in_newgame = false;
             auto ensure_sim = [&]() {
                 if (scene_sim && scene_sim_level == scene.level())
                     return;
                 const int lvl =
                     std::min(scene.level(),
                              static_cast<int>(maps.maps.size()) - 1);
+                if (!scene_new_run && scene_sim) {
+                    scene_ctx.run = scene_sim->run();
+                    scene_ctx.player = scene_sim->player();
+                }
+                scene_new_run = false;
+                scene_ctx.difficulty = static_cast<w3d::game::Difficulty>(
+                    scene.cfg().gameplay.difficulty);
+                scene_ctx.map_index = lvl;
+                scene_ctx.sod = args.sod;
                 scene_sim = std::make_unique<Simulation>(
-                    w3d::game::Level::from_map(maps.maps[static_cast<std::size_t>(lvl)]));
+                    w3d::game::Level::from_map(maps.maps[static_cast<std::size_t>(lvl)]),
+                    scene_ctx);
                 scene_sim_level = lvl;
                 flash = Flash{};
                 w3d::render::effective_palette(flash, palette);
                 prev_snap = {};
                 prev_snap_count = 0;
-                prev_weapon_cooldown = 0;
                 // WS5: set the music track for the level (silenced if music_off).
                 const int track =
                     music_for_level(lvl, args.sod,
@@ -879,6 +940,12 @@ int main(int argc, char** argv) {
                             ie.my = static_cast<int>(ev.motion.y);
                             scene.on_input(ie);
                         }
+                    } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                        // WS7a: releasing the trigger ends the bt_attack
+                        // hold (only meaningful while captured in Game).
+                        if (ev.button.button == SDL_BUTTON_LEFT &&
+                            scene.scene() == w3d::app::Scene::Game)
+                            live.release_shoot();
                     } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
                         pad = SDL_OpenGamepad(ev.gdevice.which);
                         if (pad)
@@ -947,10 +1014,18 @@ int main(int argc, char** argv) {
                 const bool in_game = scene.scene() == w3d::app::Scene::Game;
                 if (in_game && !was_in_game)
                     ensure_sim();
-                if (!in_game && was_in_game)
-                    // Leaving the Game scene: release the captured mouse.
+                if (!in_game && was_in_game) {
+                    // Leaving the Game scene: release the captured mouse
+                    // and any held fire (1992 bt_attack hold).
                     SDL_SetWindowRelativeMouseMode(window.window(), false);
+                    live.release_shoot();
+                }
                 was_in_game = in_game;
+                // WS7a: entering the NewGame scene starts a new 1992 run —
+                // the next Game-scene sim gets fresh run/player state.
+                if (scene.scene() == w3d::app::Scene::NewGame && !in_newgame)
+                    scene_new_run = true;
+                in_newgame = scene.scene() == w3d::app::Scene::NewGame;
 
                 // WS6: gamepad menu navigation (out of the Game scene):
                 // the digitalized direction with repeat becomes synthetic
@@ -1027,7 +1102,9 @@ int main(int argc, char** argv) {
                             static_cast<float>(nc.audio.sfx_volume) / 100.0f);
                     if (nc.audio.music_on != applied.audio.music_on)
                         audio_dev->setMusicOn(nc.audio.music_on);
-                    // difficulty is stored-only (WS7) — nothing to apply live.
+                    // WS7a: difficulty applies when the level sim is
+                    // (re)built — a mid-run change takes effect on the next
+                    // level (the 1992 reads starthitpoints at spawn).
                     if (interactive) {
                         std::string serr;
                         if (!w3d::app::save_config(cfg_path, scene.cfg(),
@@ -1052,10 +1129,10 @@ int main(int argc, char** argv) {
                         // Same live-scale rule as the legacy loop above.
                         w3d::render::build_frame(frame, *scene_sim, prev_snap,
                                                  prev_snap_count,
-                                                 prev_weapon_cooldown,
+                                                 scene_sim->weapon(),
+                                                 scene_sim->weaponframe(),
                                                  weapon_shift,
                                                  renderer.res_scale());
-                        prev_weapon_cooldown = scene_sim->weapon_cooldown();
                         prev_snap = frame.actor_snap;
                         prev_snap_count = frame.actor_snap_count;
                         w3d::render::update_flash(flash, frame.flash_event);

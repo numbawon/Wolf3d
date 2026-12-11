@@ -47,7 +47,8 @@ namespace gamepad {
 // SDL3 key name -> held movement mask (0 = not a movement key).
 [[nodiscard]] std::uint8_t movement_key_mask(const char* key);
 // SDL3 key name on a key-DOWN event -> one-shot: 0 = none, 1 = shoot,
-// 2 = activate.
+// 2 = activate, 3..6 = weapon select 1..4 (1992 keys 1..4 -> weapon
+// 0..3, SimInput.selectweapon = value - 3).
 [[nodiscard]] int one_shot_event(const char* key);
 
 // Live input state: held keys + pending one-shots + accumulated relative
@@ -63,6 +64,13 @@ class LiveInput {
     void on_mouse(double xrel);
     // Mouse button 1 pressed while the mouse is captured (original: fire).
     void shoot();
+    // WS7a: 1992 bt_attack hold state — the fire button being HELD (not
+    // just the down edge): drives the MG/chaingun auto-repeat in the sim
+    // (SimInput.shoot_held). Set by the down edges of shoot()/gamepad A;
+    // cleared by release.
+    [[nodiscard]] bool fire_held() const { return fire_held_; }
+    // WS7a: release of the fire button (mouse up / gamepad A up).
+    void release_shoot();
     // WS6: gamepad (standard mapping, digitalized). on_gamepad_button
     // has EDGE semantics: the one-shots (A -> shoot, B -> activate)
     // fire on the down edge only; holding never re-fires (matches the
@@ -82,6 +90,8 @@ class LiveInput {
     std::uint8_t held_ = 0;
     bool shoot_ = false;
     bool activate_ = false;
+    int select_ = -1;  // WS7a: pending weapon select (0..3), -1 = none
+    bool fire_held_ = false;  // WS7a: fire button currently held
     double dx_ = 0.0;
     double sensitivity_ = 1.0;
     // WS6: gamepad state (held-button bitmask + digitalized stick bits).

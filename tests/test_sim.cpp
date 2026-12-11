@@ -16,7 +16,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "game/actors.hpp"
@@ -454,33 +456,121 @@ static void test_shoot_kills() {
     Simulation sim(Level::from_map(m));
     CHECK_EQ(sim.level().total_kills, 1);
     CHECK_EQ(sim.alive_enemies(), 1);
-    // weapon starts ready; shoot on tick 0
+    // WS7a: the 1992 attackinfo state machine (pistol): the fire tick
+    // sets weaponframe 1 (no damage yet); step 0 completes on tick 6
+    // (frame 2); the GunAttack lands when step 1 completes, on tick 12
+    // (frame 3); frame 4 on 18; ready (frame 0) on 24. `fire` is passed
+    // every tick (held fire): mid-attack presses are swallowed, and the
+    // held fire re-starts the attack on the first tick after it ends —
+    // the 1992 T_Attack->T_Player handoff, so the re-fire is at 25, not
+    // 24 (shot period 25 ticks while held).
     SimInput fire;
     fire.shoot = true;
-    sim.tick(fire);
+    sim.tick(fire);  // tick 0: fire edge
+    CHECK_EQ(sim.score().kills, 0);
+    CHECK_EQ(sim.weaponframe(), 1);
+    CHECK_EQ(sim.player().ammo, kStartAmmo);
+    tick_n(sim, 5, fire);  // tick 5: still attack frame 1
+    CHECK_EQ(sim.weaponframe(), 1);
+    sim.tick(fire);  // tick 6: step 0 done -> frame 2
+    CHECK_EQ(sim.weaponframe(), 2);
+    tick_n(sim, 5, fire);  // tick 11: still frame 2
+    CHECK_EQ(sim.weaponframe(), 2);
+    sim.tick(fire);  // tick 12: GunAttack (SFX 24, the 1992 pistol)
+    CHECK_EQ(sim.score().kills, 0);
+    CHECK_EQ(sim.player().ammo, kStartAmmo - 1);
+    CHECK_EQ(sim.weaponframe(), 3);
+    int shot1 = -1;
+    for (const auto& e : sim.events())
+        if (e.type == Simulation::Event::SfxSound && e.sfxIndex == 24)
+            shot1 = 1;
+    CHECK_EQ(shot1, 1);
+    // 1992 damage by Chebyshev tile distance (d = 3 < 4: rnd/6, doubled
+    // by the non-combat fudge): the fixed-seed first shot does 24,
+    // leaving the 25-hp guard at 1 — d < 2 is needed for a one-shot.
+    const Actor* guard = nullptr;
+    const Actor* drop = nullptr;
+    for (const auto& a : sim.level().actors) {
+        if (a.def && a.def->kind == ActorKind::kEnemy)
+            guard = &a;  // kind, not def->enemy (every def defaults to
+        // kGuard — a dropped clip would match the enemy branch)
+        else if (a.def && a.def->collectible)
+            drop = &a;
+    }
+    CHECK(guard != nullptr);
+    if (!guard)
+        return;
+    CHECK_EQ(guard->hitpoints, 1);
+    CHECK(drop == nullptr);  // no drop while alive
+    // Second attack: re-fired at tick 25 (first tick after the attack
+    // ended at 24), the killing GunAttack on tick 37.
+    tick_n(sim, 24, fire);  // tick 36: attack frame 2 of the 2nd attack
+    CHECK_EQ(sim.weaponframe(), 2);
+    CHECK_EQ(sim.score().kills, 0);
+    sim.tick(fire);  // tick 37: GunAttack — the guard dies
     CHECK_EQ(sim.score().kills, 1);
     CHECK_EQ(sim.alive_enemies(), 0);
-    CHECK_EQ(sim.weapon_cooldown(), 23);  // 24 set, 1 decremented this tick
-    const Actor* guard = nullptr;
-    for (const auto& a : sim.level().actors)
-        if (a.def && a.def->enemy == EnemyType::kGuard)
+    CHECK_EQ(sim.player().ammo, kStartAmmo - 2);
+    CHECK_EQ(sim.weaponframe(), 3);
+    CHECK_EQ(sim.run().score, 100);  // guard kill points (KillActor)
+    CHECK_EQ(sim.run().lives, kLivesNew);  // 100 < nextextra (40000)
+    // Death: the die1 chain (1992 id_WL_ACT2.C), 5 frames x 8 ticks
+    // (90,91,92,93,95; the reference frame rate — the 1992 die states
+    // tick at 15, the scream delay below keeps the 1992 value).
+    guard = nullptr;
+    drop = nullptr;
+    for (const auto& a : sim.level().actors) {
+        // kind, not def->enemy: every def defaults enemy = kGuard, so a
+        // dropped clip would match the enemy branch.
+        if (a.def && a.def->kind == ActorKind::kEnemy)
             guard = &a;
+        else if (a.def && a.def->collectible)
+            drop = &a;
+    }
     CHECK(guard != nullptr);
     if (!guard)
         return;
     CHECK_EQ(guard->sprite, 90);  // first death frame
-    // a second shot on the same tick stream is swallowed while cooling
-    sim.tick(fire);
-    CHECK_EQ(sim.score().kills, 1);
-    // death animation: 5 frames x 8 ticks (frames 90,91,92,93,95)
-    tick_n(sim, 7);  // tick 8: frame 1
-    CHECK_EQ(guard->sprite, 91);
-    tick_n(sim, 16);  // tick 24: frame 3; weapon back to 0
-    CHECK_EQ(sim.weapon_cooldown(), 0);
+    CHECK_EQ(guard->hitpoints, -61);  // fixed-seed second shot: 62 dmg
+    // Kill drop (PlaceItemType bo_clip2): appended at the guard's cell,
+    // sprite 28, carrying the clip2 effect (+4, not the def's +8).
+    CHECK_EQ(sim.thing_count(), 2);
+    CHECK(drop != nullptr);
+    if (drop) {
+        CHECK_EQ(drop->sprite, 28);
+        CHECK_EQ(drop->x, 7);
+        CHECK_EQ(drop->y, 12);
+        CHECK_EQ(drop->bonus, Bonus::kClip2);
+    }
+    // The death scream (A_DeathScream) is the die1 state's EXIT action:
+    // 15 ticks after the kill (tick 52), sound 76 = the guard table
+    // {29,22,25,73,74,76,77,78}[rnd%8] on this seed, at the guard's cell.
+    tick_n(sim, 14, fire);  // tick 51: one tick before the scream
+    int scream = -1;
+    double sx = 0, sy = 0;
+    sim.tick(fire);  // tick 52: the die1 exit action fires
+    for (const auto& e : sim.events())
+        if (e.type == Simulation::Event::SfxSound) {
+            scream = e.sfxIndex;
+            sx = e.wx;
+            sy = e.wy;
+        }
+    CHECK_EQ(scream, 76);
+    CHECK_EQ(sx, 7.5);
+    CHECK_EQ(sy, 12.5);
+    CHECK_EQ(guard->scream_ticks, -1);  // already screamed
+    // Death animation and the weapon cycle: the 2nd attack is ready at
+    // 49, the 3rd re-fires at 50 (period 25) with its GunAttack on 62.
+    tick_n(sim, 7, fire);  // tick 59: death frame 2, 3rd attack frame 2
+    CHECK_EQ(guard->sprite, 92);
+    CHECK_EQ(sim.weaponframe(), 2);
+    tick_n(sim, 3, fire);  // tick 62: 3rd GunAttack (ammo 5), frame 3
+    CHECK_EQ(sim.player().ammo, kStartAmmo - 3);
+    tick_n(sim, 5, fire);  // tick 67: death frame 3
     CHECK_EQ(guard->sprite, 93);
-    tick_n(sim, 8);  // tick 32: final frame
+    tick_n(sim, 2, fire);  // tick 69: final death frame (self-loop)
     CHECK_EQ(guard->sprite, 95);
-    tick_n(sim, 8);  // tick 40: animation done, stays on 95
+    tick_n(sim, 8, fire);  // tick 77: animation done, stays on the corpse
     CHECK_EQ(guard->sprite, 95);
     CHECK(!guard->animating);
 }
@@ -608,6 +698,14 @@ static void test_input_keymap() {
     CHECK_EQ(one_shot_event("right ctrl"), 0);
     CHECK_EQ(one_shot_event("space"), 2);
     CHECK_EQ(one_shot_event("up"), 0);
+    // WS7a: 1992 keys 1..4 -> weapon select 0..3 (codes 3..6); "5" and
+    // "0" are not weapon keys.
+    CHECK_EQ(one_shot_event("1"), 3);
+    CHECK_EQ(one_shot_event("2"), 4);
+    CHECK_EQ(one_shot_event("3"), 5);
+    CHECK_EQ(one_shot_event("4"), 6);
+    CHECK_EQ(one_shot_event("5"), 0);
+    CHECK_EQ(one_shot_event("0"), 0);
     // Exact names as reported by SDL3 3.4.20 (capitalized).
     CHECK_EQ(movement_key_mask("Up"), kFwd);
     CHECK_EQ(movement_key_mask("Down"), kBwd);
@@ -653,6 +751,31 @@ static void test_input_live() {
     in.on_key("f", false);
     CHECK(in.take().shoot);
     CHECK(!in.take().shoot);
+    // WS7a: the fire hold (1992 bt_attack): held on the down tick and the
+    // ticks after, released on the key-up; the mouse release too.
+    in.on_key("f", true);
+    s = in.take();
+    CHECK(s.shoot);
+    CHECK(s.shoot_held);
+    s = in.take();
+    CHECK(!s.shoot);
+    CHECK(s.shoot_held);  // still held
+    in.on_key("f", false);
+    s = in.take();
+    CHECK(!s.shoot_held);
+    in.shoot();
+    s = in.take();
+    CHECK(s.shoot_held);
+    in.release_shoot();
+    CHECK(!in.take().shoot_held);
+    // WS7a: keys 1..4 -> weapon select one-shot (0..3).
+    in.on_key("3", true);
+    s = in.take();
+    CHECK_EQ(s.selectweapon, 2);
+    CHECK_EQ(in.take().selectweapon, -1);
+    in.on_key("1", true);
+    in.on_key("1", false);
+    CHECK_EQ(in.take().selectweapon, 0);
     // Activate (space) likewise.
     in.on_key("space", true);
     CHECK(in.take().activate);
@@ -882,16 +1005,22 @@ static void test_1992_axis_slide() {
     CHECK_EQ(sim.angle(), 315);
     SimInput fwd;
     fwd.forward = true;
-    int pushes = 0;
+    // 1992 ClipMove (WL_AGENT.C): the rejected combined move plays
+    // HITWALLSND (soundname 0) — only on the last two ticks here, when
+    // both axes are fully blocked in the corner (the axis fallbacks
+    // cover the slide). The 1992 SD_SoundPlaying gate is deduped by the
+    // app; the sim emits per blocked move.
+    int wallhits = 0;
     for (int t = 0; t < 40; ++t) {
         sim.tick(fwd);
         for (const auto& e : sim.events())
-            if (e.type == Simulation::Event::SfxPushwall)
-                ++pushes;
+            if (e.type == Simulation::Event::SfxSound &&
+                e.sfxIndex == kHitWall)
+                ++wallhits;
     }
     CHECK_EQ(sim.x(), 6.65234375);   // 435968/65536, 38 moves along x
     CHECK_EQ(sim.y(), 14.65234375);  // 960256/65536, 38 moves along y
-    CHECK_EQ(pushes, 2);             // ticks 39-40: both axes fully blocked
+    CHECK_EQ(wallhits, 2);           // ticks 39-40: both axes blocked
 }
 
 // ----------------------------------------------------------- acceptance
@@ -959,6 +1088,686 @@ static void test_walk_all_maps() {
                 all.size(), kWalkTicks, completed, pass1.size());
 }
 
+// ------------------------------------------------------ WS7a: 1992 combat
+// Goldens from the 1992 id source (scratch w3d_ref/idsrc): attackinfo +
+// T_Attack + Cmd_Fire + CheckWeaponChange (WL_AGENT.C), starthitpoints +
+// A_DeathScream (WL_ACT2.C), GetBonus / GivePoints / GiveWeapon /
+// UpdateFace (WL_AGENT.C).
+
+// The pinned 1992 data tables, as implemented in actors.cpp.
+static void test_1992_enemy_data() {
+    g_current = "1992_enemy_data";
+    struct Hp {
+        EnemyType t;
+        int r, n, h;  // recruit / normal / hard
+    };
+    const Hp rows[] = {
+        {EnemyType::kGuard, 25, 25, 50},
+        {EnemyType::kOfficer, 50, 50, 100},
+        {EnemyType::kSS, 100, 100, 200},
+        {EnemyType::kDog, 1, 1, 1},
+        {EnemyType::kZombie, 45, 55, 55},
+        {EnemyType::kFakeHitler, 200, 300, 400},
+        {EnemyType::kHitler, 800, 950, 1050},
+        {EnemyType::kFettgesicht, 850, 950, 1050},
+        {EnemyType::kSchabbs, 850, 950, 1550},
+        {EnemyType::kGretel, 850, 950, 1050},
+        {EnemyType::kHans, 850, 950, 1050},
+        {EnemyType::kOtto, 850, 950, 1050},
+    };
+    for (const auto& r : rows) {
+        CHECK_EQ(enemy_hitpoints(r.t, Difficulty::kRecruit), r.r);
+        CHECK_EQ(enemy_hitpoints(r.t, Difficulty::kNormal), r.n);
+        CHECK_EQ(enemy_hitpoints(r.t, Difficulty::kHard), r.h);
+    }
+    const EnemyType ts[12] = {EnemyType::kGuard, EnemyType::kOfficer,
+                              EnemyType::kSS, EnemyType::kDog,
+                              EnemyType::kZombie, EnemyType::kFakeHitler,
+                              EnemyType::kHitler, EnemyType::kFettgesicht,
+                              EnemyType::kSchabbs, EnemyType::kGretel,
+                              EnemyType::kHans, EnemyType::kOtto};
+    const int kills[12] = {100, 400, 500, 200, 700, 2000, 5000, 5000,
+                           5000, 5000, 5000, 5000};
+    for (int i = 0; i < 12; ++i)
+        CHECK_EQ(enemy_kill_points(ts[i]), kills[i]);
+    // 1992 drops (id_WL_ACT2.C GiveDrop paths).
+    CHECK_EQ(enemy_drop(EnemyType::kGuard, 1), Bonus::kClip2);
+    CHECK_EQ(enemy_drop(EnemyType::kOfficer, 1), Bonus::kClip2);
+    CHECK_EQ(enemy_drop(EnemyType::kZombie, 1), Bonus::kClip2);
+    CHECK_EQ(enemy_drop(EnemyType::kSS, 1), Bonus::kMachinegun);
+    CHECK_EQ(enemy_drop(EnemyType::kSS, 2), Bonus::kClip2);
+    CHECK_EQ(enemy_drop(EnemyType::kSS, 3), Bonus::kClip2);
+    CHECK_EQ(enemy_drop(EnemyType::kHans, 1), Bonus::kKey1);
+    CHECK_EQ(enemy_drop(EnemyType::kGretel, 1), Bonus::kKey1);
+    CHECK_EQ(enemy_drop(EnemyType::kHitler, 1), Bonus::kNone);
+    CHECK_EQ(enemy_drop(EnemyType::kFettgesicht, 1), Bonus::kNone);
+    CHECK_EQ(enemy_drop(EnemyType::kOtto, 1), Bonus::kNone);
+    // A_DeathScream (id_WL_ACT2.C): realHitler says EVA (54); SCHEIST
+    // (57) is the mechahitler's line and is not a class here.
+    CHECK_EQ(enemy_death_sound(EnemyType::kZombie, 0), kAhhhg);
+    CHECK_EQ(enemy_death_sound(EnemyType::kOfficer, 0), kNeinSoVas);
+    CHECK_EQ(enemy_death_sound(EnemyType::kSS, 0), kLeben);
+    CHECK_EQ(enemy_death_sound(EnemyType::kDog, 0), kDogDeath);
+    CHECK_EQ(enemy_death_sound(EnemyType::kHans, 0), kMutti);
+    CHECK_EQ(enemy_death_sound(EnemyType::kSchabbs, 0), kMeingott);
+    CHECK_EQ(enemy_death_sound(EnemyType::kFakeHitler, 0), kHitlerha);
+    CHECK_EQ(enemy_death_sound(EnemyType::kHitler, 0), kEva);
+    CHECK_EQ(enemy_death_sound(EnemyType::kGretel, 0), kMein);
+    CHECK_EQ(enemy_death_sound(EnemyType::kOtto, 0), kDonner);
+    CHECK_EQ(enemy_death_sound(EnemyType::kFettgesicht, 0), kRose);
+    const int guard[8] = {kDeathScream1, kDeathScream2, kDeathScream3,
+                          kDeathScream4, kDeathScream5, kDeathScream7,
+                          kDeathScream8, kDeathScream9};
+    for (int i = 0; i < 8; ++i)
+        CHECK_EQ(enemy_death_sound(EnemyType::kGuard, i), guard[i]);
+    CHECK_EQ(enemy_death_sound(EnemyType::kGuard, 8), guard[0]);  // %8
+    // die1 tictime (the A_DeathScream delay on the die1 exit action).
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kGuard), 15);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kOfficer), 11);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kSS), 15);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kDog), 15);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kZombie), 7);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kHans), 15);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kGretel), 15);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kSchabbs), 10);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kFakeHitler), 10);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kHitler), 1);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kFettgesicht), 1);
+    CHECK_EQ(enemy_scream_ticks(EnemyType::kOtto), 1);
+}
+
+// The full attackinfo state machine, per weapon (idsrc WL_AGENT.C).
+static void test_1992_attack_machine() {
+    g_current = "1992_attack_machine";
+    auto open = [] {
+        auto m = make_map();
+        open_rect(m, 4, 10, 14, 14);
+        put_start(m, 4, 12);
+        return m;
+    };
+    // Knife: frames 1..4 at ticks 0/6/12/18 (strike on 12), ready at 24,
+    // no ammo use, weapon unchanged.
+    {
+        SimContext ctx;
+        ctx.player.weapon = kWpKnife;
+        ctx.player.chosenweapon = kWpKnife;
+        Simulation sim(Level::from_map(open()), ctx);
+        SimInput fire;
+        fire.shoot = true;
+        sim.tick(fire);
+        CHECK_EQ(sim.weaponframe(), 1);
+        tick_n(sim, 5);
+        CHECK_EQ(sim.weaponframe(), 1);
+        for (int f = 2; f <= 4; ++f) {
+            sim.tick({});
+            CHECK_EQ(sim.weaponframe(), f);
+            tick_n(sim, 5);
+            CHECK_EQ(sim.weaponframe(), f);
+        }
+        sim.tick({});  // tick 24: case -1, ready
+        CHECK_EQ(sim.weaponframe(), 0);
+        CHECK_EQ(sim.weapon(), kWpKnife);
+        CHECK_EQ(sim.player().ammo, kStartAmmo);
+    }
+    // MG tap (no hold): one shot on tick 12, frames 1/2/3/4, ready 24.
+    {
+        SimContext ctx;
+        ctx.player.weapon = kWpMachinegun;
+        ctx.player.bestweapon = kWpMachinegun;
+        Simulation sim(Level::from_map(open()), ctx);
+        SimInput fire;
+        fire.shoot = true;
+        sim.tick(fire);
+        tick_n(sim, 11);
+        CHECK_EQ(sim.player().ammo, kStartAmmo);
+        sim.tick({});  // tick 12: GunAttack
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 1);
+        CHECK_EQ(sim.weaponframe(), 3);
+        tick_n(sim, 6);  // tick 18: frame 4
+        CHECK_EQ(sim.weaponframe(), 4);
+        tick_n(sim, 6);  // tick 24: ready
+        CHECK_EQ(sim.weaponframe(), 0);
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 1);
+    }
+    // MG held: shots on 12/24/36/48 (4), released at 54 -> ready at 60.
+    {
+        SimContext ctx;
+        ctx.player.weapon = kWpMachinegun;
+        ctx.player.bestweapon = kWpMachinegun;
+        Simulation sim(Level::from_map(open()), ctx);
+        SimInput fire;
+        fire.shoot = true;
+        fire.shoot_held = true;
+        SimInput hold;
+        hold.shoot_held = true;
+        sim.tick(fire);
+        for (int t = 1; t <= 53; ++t)
+            sim.tick(hold);
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 4);  // shots 12/24/36/48
+        sim.tick({});  // tick 54: case 3, no hold -> no jump
+        CHECK_EQ(sim.weaponframe(), 4);
+        tick_n(sim, 6);  // tick 60: ready
+        CHECK_EQ(sim.weaponframe(), 0);
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 4);
+    }
+    // Chaingun tap: two shots (12 and 18 via the case 4 fall-through),
+    // ready at 24.
+    {
+        SimContext ctx;
+        ctx.player.weapon = kWpChaingun;
+        ctx.player.bestweapon = kWpChaingun;
+        Simulation sim(Level::from_map(open()), ctx);
+        SimInput fire;
+        fire.shoot = true;
+        sim.tick(fire);
+        tick_n(sim, 11);
+        sim.tick({});  // tick 12: shot 1
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 1);
+        sim.tick({});  // tick 13
+        sim.tick({});  // tick 14
+        sim.tick({});  // tick 15
+        sim.tick({});  // tick 16
+        sim.tick({});  // tick 17
+        sim.tick({});  // tick 18: shot 2 (case 4 -> case 1)
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 2);
+        CHECK_EQ(sim.weaponframe(), 4);
+        tick_n(sim, 6);  // tick 24: ready
+        CHECK_EQ(sim.weaponframe(), 0);
+    }
+    // Chaingun held: shots on 12/18/24/30 while held (case 4 jumps the
+    // step), then the case 4 fall-through still fires once (36 is step 1,
+    // 42 is step 2) after the release at 36, and ready on 48.
+    {
+        SimContext ctx;
+        ctx.player.weapon = kWpChaingun;
+        ctx.player.bestweapon = kWpChaingun;
+        Simulation sim(Level::from_map(open()), ctx);
+        SimInput fire;
+        fire.shoot = true;
+        fire.shoot_held = true;
+        SimInput hold;
+        hold.shoot_held = true;
+        sim.tick(fire);
+        for (int t = 1; t <= 35; ++t)
+            sim.tick(hold);
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 4);  // 12/18/24/30
+        sim.tick({});  // tick 36: step 1 fires regardless of the hold
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 5);
+        CHECK_EQ(sim.weaponframe(), 3);
+        sim.tick({});
+        sim.tick({});
+        sim.tick({});
+        sim.tick({});
+        sim.tick({});  // tick 41
+        sim.tick({});  // tick 42: step 2 case 4 (no hold) -> case 1
+        CHECK_EQ(sim.player().ammo, kStartAmmo - 6);
+        CHECK_EQ(sim.weaponframe(), 4);
+        tick_n(sim, 6);  // tick 48: ready
+        CHECK_EQ(sim.weaponframe(), 0);
+    }
+    // No-ammo gun (the 1992 case 1 skip; "can only happen with the chain
+    // gun" per the 1992 comment, but the path is general): frames
+    // 1(0-5)/2(6-11)/4(12-17), ready at 18, weapon falls back to knife.
+    {
+        SimContext ctx;
+        ctx.player.weapon = kWpPistol;
+        ctx.player.ammo = 0;
+        Simulation sim(Level::from_map(open()), ctx);
+        SimInput fire;
+        fire.shoot = true;
+        sim.tick(fire);
+        tick_n(sim, 5);
+        CHECK_EQ(sim.weaponframe(), 1);
+        sim.tick({});  // tick 6
+        CHECK_EQ(sim.weaponframe(), 2);
+        tick_n(sim, 5);
+        CHECK_EQ(sim.weaponframe(), 2);
+        sim.tick({});  // tick 12: case 1 no-ammo: attackframe++ then break
+        CHECK_EQ(sim.weaponframe(), 4);
+        tick_n(sim, 5);
+        CHECK_EQ(sim.weaponframe(), 4);
+        sim.tick({});  // tick 18: case -1: knife
+        CHECK_EQ(sim.weaponframe(), 0);
+        CHECK_EQ(sim.weapon(), kWpKnife);
+    }
+}
+
+// 1992 CheckWeaponChange: keys 1-4 select weapons 0-3, capped at
+// bestweapon, never while out of ammo.
+static void test_1992_weapon_select() {
+    g_current = "1992_weapon_select";
+    auto m = make_map();
+    open_rect(m, 4, 10, 14, 14);
+    put_start(m, 4, 12);
+    Simulation sim(Level::from_map(m));
+    CHECK_EQ(sim.weapon(), kWpPistol);  // new-game default
+    CHECK_EQ(sim.player().chosenweapon, kWpPistol);
+    CHECK_EQ(sim.player().bestweapon, kWpPistol);
+    SimInput in;
+    in.selectweapon = 0;
+    sim.tick(in);
+    CHECK_EQ(sim.weapon(), kWpKnife);
+    CHECK_EQ(sim.player().chosenweapon, kWpKnife);
+    // Keys 3/4 beyond bestweapon (pistol): ignored (no auto-revert — the
+    // 1992 only changes the weapon when the key is within reach).
+    in.selectweapon = 2;
+    sim.tick(in);
+    CHECK_EQ(sim.weapon(), kWpKnife);
+    in.selectweapon = 3;
+    sim.tick(in);
+    CHECK_EQ(sim.weapon(), kWpKnife);
+    in.selectweapon = 1;
+    sim.tick(in);
+    CHECK_EQ(sim.weapon(), kWpPistol);
+    // With an MG in bestweapon, key 3 works.
+    SimContext ctx;
+    ctx.player.bestweapon = kWpMachinegun;
+    Simulation sim2(Level::from_map(m), ctx);
+    SimInput in2;
+    in2.selectweapon = 2;
+    sim2.tick(in2);
+    CHECK_EQ(sim2.weapon(), kWpMachinegun);
+    CHECK_EQ(sim2.player().chosenweapon, kWpMachinegun);
+    // No ammo: never switch (must use the knife).
+    SimContext ctx2;
+    ctx2.player.ammo = 0;
+    Simulation sim3(Level::from_map(m), ctx2);
+    SimInput in3;
+    in3.selectweapon = 0;
+    sim3.tick(in3);
+    CHECK_EQ(sim3.weapon(), kWpPistol);
+}
+
+// Kills: points, drops, and the delayed death scream (die1 tictime).
+static void test_1992_kills_drops() {
+    g_current = "1992_kills_drops";
+    auto scene = [](std::uint16_t value) {
+        auto m = make_map();
+        open_rect(m, 4, 10, 14, 14);
+        put_start(m, 4, 12);
+        put(m, 7, 12, value);
+        return m;
+    };
+    auto rapid_fire = [](Simulation& sim) {
+        SimInput fire;
+        fire.shoot = true;
+        for (int t = 0; t < 1000; ++t) {
+            sim.tick(fire);
+            if (sim.alive_enemies() == 0)
+                return t;
+        }
+        return -1;
+    };
+    // Guard: 100 points, a +4 clip2 drop, scream on the 8-scream table
+    // at die1+15.
+    {
+        Simulation sim(Level::from_map(scene(108)));
+        const int k = rapid_fire(sim);
+        CHECK(k >= 0);
+        CHECK_EQ(sim.score().kills, 1);
+        CHECK_EQ(sim.run().score, 100);
+        bool dropped = false;
+        for (const auto& a : sim.level().actors)
+            if (a.bonus == Bonus::kClip2 && !a.removed)
+                dropped = true;
+        CHECK(dropped);
+        std::vector<int> screams;
+        for (int i = 0; i < 15; ++i) {
+            sim.tick({});
+            for (const auto& e : sim.events())
+                if (e.type == Simulation::Event::SfxSound)
+                    screams.push_back(e.sfxIndex);
+        }
+        CHECK_EQ(screams.size(), 1u);
+        if (screams.size() == 1) {
+            const bool in_table =
+                screams[0] == kDeathScream1 || screams[0] == kDeathScream2 ||
+                screams[0] == kDeathScream3 || screams[0] == kDeathScream4 ||
+                screams[0] == kDeathScream5 || screams[0] == kDeathScream7 ||
+                screams[0] == kDeathScream8 || screams[0] == kDeathScream9;
+            CHECK(in_table);
+        }
+    }
+    // Officer: 400 points, clip2 drop, NEINSOVAS at die1+11.
+    {
+        Simulation sim(Level::from_map(scene(116)));
+        CHECK(rapid_fire(sim) >= 0);
+        CHECK_EQ(sim.run().score, 400);
+        std::vector<int> screams;
+        for (int i = 0; i < 11; ++i) {
+            sim.tick({});
+            for (const auto& e : sim.events())
+                if (e.type == Simulation::Event::SfxSound)
+                    screams.push_back(e.sfxIndex);
+        }
+        CHECK_EQ(screams.size(), 1u);
+        if (screams.size() == 1)
+            CHECK_EQ(screams[0], kNeinSoVas);
+    }
+    // SS: 500 points; the MG drops only when bestweapon < MG.
+    {
+        Simulation sim(Level::from_map(scene(126)));
+        CHECK(rapid_fire(sim) >= 0);
+        CHECK_EQ(sim.run().score, 500);
+        bool mg = false;
+        for (const auto& a : sim.level().actors)
+            if (a.bonus == Bonus::kMachinegun && !a.removed)
+                mg = true;
+        CHECK(mg);
+    }
+    {
+        SimContext ctx;
+        ctx.player.bestweapon = kWpMachinegun;
+        Simulation sim(Level::from_map(scene(126)), ctx);
+        CHECK(rapid_fire(sim) >= 0);
+        bool mg = false, clip2 = false;
+        for (const auto& a : sim.level().actors) {
+            if (a.removed)
+                continue;
+            if (a.bonus == Bonus::kMachinegun)
+                mg = true;
+            if (a.bonus == Bonus::kClip2)
+                clip2 = true;
+        }
+        CHECK(!mg);
+        CHECK(clip2);
+    }
+    // Zombie: 700 points, AHHHG at die1+7, clip2 drop.
+    {
+        Simulation sim(Level::from_map(scene(216)));
+        CHECK(rapid_fire(sim) >= 0);
+        CHECK_EQ(sim.run().score, 700);
+        std::vector<int> screams;
+        for (int i = 0; i < 7; ++i) {
+            sim.tick({});
+            for (const auto& e : sim.events())
+                if (e.type == Simulation::Event::SfxSound)
+                    screams.push_back(e.sfxIndex);
+        }
+        CHECK_EQ(screams.size(), 1u);
+        if (screams.size() == 1)
+            CHECK_EQ(screams[0], kAhhhg);
+    }
+    // Dog: 200 points, DOGDEATH at die1+15, no drop.
+    {
+        Simulation sim(Level::from_map(scene(134)));
+        CHECK(rapid_fire(sim) >= 0);
+        CHECK_EQ(sim.run().score, 200);
+        bool dropped = false;
+        for (const auto& a : sim.level().actors)
+            if (a.def && a.def->collectible && !a.removed &&
+                a.bonus != Bonus::kNone)
+                dropped = true;
+        CHECK(!dropped);
+        std::vector<int> screams;
+        for (int i = 0; i < 15; ++i) {
+            sim.tick({});
+            for (const auto& e : sim.events())
+                if (e.type == Simulation::Event::SfxSound)
+                    screams.push_back(e.sfxIndex);
+        }
+        CHECK_EQ(screams.size(), 1u);
+        if (screams.size() == 1)
+            CHECK_EQ(screams[0], kDogDeath);
+    }
+}
+
+// 1992 GetBonus (idsrc WL_AGENT.C): the pickup effects.
+static void test_1992_get_bonus() {
+    g_current = "1992_get_bonus";
+    auto corridor = [](std::vector<std::pair<int, std::uint16_t>> items) {
+        auto m = make_map();
+        open_rect(m, 4, 10, 14, 14);
+        put_start(m, 4, 12);
+        for (const auto& [x, v] : items)
+            put(m, static_cast<std::uint16_t>(x), 12, v);
+        return m;
+    };
+    auto walk_in = [](Simulation& sim, int ticks) {
+        SimInput fwd;
+        fwd.forward = true;
+        tick_n(sim, ticks, fwd);
+    };
+    // Clip +8, gold key, cross +100/treasure; first aid STAYS at full hp.
+    {
+        Simulation sim(Level::from_map(
+            corridor({{6, 49}, {8, 43}, {10, 52}, {12, 48}})));
+        CHECK_EQ(sim.player().ammo, kStartAmmo);
+        walk_in(sim, 400);
+        CHECK_EQ(sim.player().ammo, kStartAmmo + 8);
+        CHECK(sim.gold_key());
+        CHECK(!sim.silver_key());
+        CHECK_EQ(sim.run().score, 100);
+        CHECK_EQ(sim.score().treasures, 1);
+        CHECK_EQ(sim.player().health, 100);
+        bool aid_stays = false;
+        for (const auto& a : sim.level().actors)
+            if (a.bonus == Bonus::kFirstAid && !a.removed)
+                aid_stays = true;
+        CHECK(aid_stays);
+    }
+    // First aid heals when wounded (50 -> 75) and is consumed.
+    {
+        SimContext ctx;
+        ctx.player.health = 50;
+        Simulation sim(Level::from_map(corridor({{6, 48}})), ctx);
+        walk_in(sim, 60);
+        CHECK_EQ(sim.player().health, 75);
+        bool gone = true;
+        for (const auto& a : sim.level().actors)
+            if (a.bonus == Bonus::kFirstAid && !a.removed)
+                gone = false;
+        CHECK(gone);
+    }
+    // Clip cap: 95 + 8 -> 99.
+    {
+        SimContext ctx;
+        ctx.player.ammo = 95;
+        Simulation sim(Level::from_map(corridor({{6, 49}})), ctx);
+        walk_in(sim, 60);
+        CHECK_EQ(sim.player().ammo, kAmmoMax);
+    }
+    // MG pickup: +6 ammo, weapon/bestweapon/chosenweapon to MG.
+    {
+        Simulation sim(Level::from_map(corridor({{6, 50}})));
+        walk_in(sim, 60);
+        CHECK_EQ(sim.player().ammo, kStartAmmo + 6);
+        CHECK_EQ(sim.player().weapon, kWpMachinegun);
+        CHECK_EQ(sim.player().bestweapon, kWpMachinegun);
+        CHECK_EQ(sim.player().chosenweapon, kWpMachinegun);
+    }
+    // Chaingun pickup sets the GOTGATLING face (cleared by the next face
+    // redraw or a heal).
+    {
+        Simulation sim(Level::from_map(corridor({{6, 51}})));
+        walk_in(sim, 30);
+        CHECK_EQ(sim.player().weapon, kWpChaingun);
+        CHECK(sim.player().faceGatling);
+    }
+    // Full heal: +99 hp (cap 100), +25 ammo, an extra man.
+    {
+        SimContext ctx;
+        ctx.player.health = 40;
+        ctx.player.ammo = 10;
+        Simulation sim(Level::from_map(corridor({{6, 56}})), ctx);
+        walk_in(sim, 60);
+        CHECK_EQ(sim.player().health, 100);
+        CHECK_EQ(sim.player().ammo, 35);
+        CHECK_EQ(sim.run().lives, 4);
+    }
+    // Food +10 when wounded; inert at full hp.
+    {
+        SimContext ctx;
+        ctx.player.health = 95;
+        Simulation sim(Level::from_map(corridor({{6, 47}})), ctx);
+        walk_in(sim, 60);
+        CHECK_EQ(sim.player().health, 100);
+    }
+    {
+        Simulation sim(Level::from_map(corridor({{6, 47}})));
+        walk_in(sim, 60);
+        CHECK_EQ(sim.player().health, 100);
+        bool stays = false;
+        for (const auto& a : sim.level().actors)
+            if (a.bonus == Bonus::kFood && !a.removed)
+                stays = true;
+        CHECK(stays);
+    }
+    // Alpo +4 when wounded; gibs +1 only at hp <= 10 (stays otherwise).
+    {
+        SimContext ctx;
+        ctx.player.health = 50;
+        Simulation sim(Level::from_map(corridor({{6, 29}})), ctx);
+        walk_in(sim, 60);
+        CHECK_EQ(sim.player().health, 54);
+    }
+    {
+        SimContext ctx;
+        ctx.player.health = 10;
+        Simulation sim2(Level::from_map(corridor({{6, 61}})), ctx);
+        walk_in(sim2, 60);
+        CHECK_EQ(sim2.player().health, 11);
+    }
+    {
+        Simulation sim3(Level::from_map(corridor({{6, 61}})));
+        walk_in(sim3, 60);
+        CHECK_EQ(sim3.player().health, 100);  // untouched
+        bool stays = false;
+        for (const auto& a : sim3.level().actors)
+            if (a.bonus == Bonus::kGibs && !a.removed)
+                stays = true;
+        CHECK(stays);
+    }
+    // Silver key sets bit 2.
+    {
+        Simulation sim(Level::from_map(corridor({{6, 44}})));
+        walk_in(sim, 60);
+        CHECK(sim.silver_key());
+        CHECK(!sim.gold_key());
+    }
+}
+
+// 1992 GivePoints / GiveExtraMan: the 40000-point extra-man threshold.
+static void test_1992_extra_man() {
+    g_current = "1992_extra_man";
+    auto m = make_map();
+    open_rect(m, 4, 10, 14, 14);
+    put_start(m, 4, 12);
+    put(m, 7, 12, 108);
+    SimContext ctx;
+    ctx.run.score = kExtraPoints - 100;  // a guard kill crosses the line
+    Simulation sim(Level::from_map(m), ctx);
+    SimInput fire;
+    fire.shoot = true;
+    for (int t = 0; t < 1000 && sim.alive_enemies() > 0; ++t)
+        sim.tick(fire);
+    CHECK_EQ(sim.alive_enemies(), 0);
+    CHECK_EQ(sim.run().score, kExtraPoints);
+    CHECK_EQ(sim.run().lives, 4);      // 3 + 1
+    CHECK_EQ(sim.run().nextextra, 2 * kExtraPoints);
+    // Lives cap at 9.
+    SimContext ctx2;
+    ctx2.run.score = kExtraPoints - 100;
+    ctx2.run.lives = kLivesMax;
+    Simulation sim2(Level::from_map(m), ctx2);
+    for (int t = 0; t < 1000 && sim2.alive_enemies() > 0; ++t)
+        sim2.tick(fire);
+    CHECK_EQ(sim2.run().lives, kLivesMax);
+    CHECK_EQ(sim2.run().nextextra, 2 * kExtraPoints);
+}
+
+// 1992 UpdateFace: the US_RndT-driven face flicker (faceframe in 0..2,
+// 3 remapped to 1) and the GOTGATLING face lifecycle.
+static void test_1992_face() {
+    g_current = "1992_face";
+    auto m = make_map();
+    open_rect(m, 4, 10, 14, 14);
+    put_start(m, 4, 12);
+    Simulation sim(Level::from_map(m));
+    SimInput fwd;
+    fwd.forward = true;
+    std::set<int> frames;
+    int bad = 0;
+    for (int t = 0; t < 2000; ++t) {
+        sim.tick(fwd);
+        const int f = sim.player().faceframe;
+        if (f < 0 || f > 2)
+            ++bad;
+        frames.insert(f);
+    }
+    CHECK_EQ(bad, 0);  // faceframe stays in 0..2 (3 remapped to 1)
+    CHECK(frames.size() >= 2);  // the flicker actually changes frames
+    // GOTGATLING face: the chaingun pickup (cell 5,12) sets it on the
+    // collect tick; only a face redraw or a heal clears it, and the
+    // redraw is US_RndT-driven, so it is cleared by the flicker timer.
+    {
+        auto mm = make_map();
+        open_rect(mm, 4, 10, 14, 14);
+        put_start(mm, 4, 12);
+        put(mm, 5, 12, 51);  // chaingun, one cell ahead
+        Simulation s2(Level::from_map(mm));
+        bool was_set = false;
+        for (int t = 0; t < 500; ++t) {
+            s2.tick(fwd);
+            if (s2.player().faceGatling)
+                was_set = true;
+        }
+        CHECK(was_set);
+        CHECK(!s2.player().faceGatling);  // the face redraw cleared it
+    }
+    // HealSelf clears it on the heal tick (first aid, hp 50 -> 75).
+    {
+        auto mm = make_map();
+        open_rect(mm, 4, 10, 14, 14);
+        put_start(mm, 4, 12);
+        put(mm, 5, 12, 51);  // chaingun
+        put(mm, 9, 12, 48);  // first aid, further down
+        SimContext ctx;
+        ctx.player.health = 50;
+        Simulation s3(Level::from_map(mm), ctx);
+        // The player crosses 5,12 (~tick 7) and 9,12 (~tick 56); at
+        // tick 80 the heal has landed and nothing re-sets the flag.
+        for (int t = 0; t < 80; ++t)
+            s3.tick(fwd);
+        CHECK_EQ(s3.player().health, 75);
+        CHECK(!s3.player().faceGatling);
+    }
+}
+
+// Fixed-seed US_RndT: a full combat + pickup transcript is byte-identical
+// across two fresh simulations (the whole WS7a state machine is a
+// deterministic function of the input).
+static void test_1992_determinism() {
+    g_current = "1992_determinism";
+    auto build = [] {
+        auto m = make_map();
+        open_rect(m, 4, 10, 14, 14);
+        put_start(m, 4, 12);
+        put(m, 5, 12, 108);   // guard
+        put(m, 8, 12, 216);   // zombie
+        put(m, 10, 12, 49);   // clip
+        put(m, 12, 12, 52);   // cross
+        return m;
+    };
+    auto run = [](const w3d::Map& m) {
+        std::string out;
+        Simulation sim(Level::from_map(m));
+        SimInput in;
+        in.forward = true;
+        in.shoot = true;  // re-fire on every attack end
+        for (int t = 0; t < 600; ++t) {
+            sim.tick(in);
+            out += sim.tick_line();
+        }
+        return out;
+    };
+    const std::string a = run(build());
+    const std::string b = run(build());
+    CHECK(!a.empty());
+    CHECK_EQ(a.size(), b.size());
+    CHECK(a == b);
+}
+
 // ------------------------------------------------------------ registration
 
 // 1992 wolfdigimap spot checks (game/sndnames.hpp vs idsrc/WL_MAIN.C).
@@ -986,7 +1795,13 @@ static void test_sndnames_digimap() {
     CHECK_EQ(digi_index(kSsFire), 11);
     CHECK_EQ(digi_index(kDeathScream6), 39);
     CHECK_EQ(digi_index(kDonner), 36);
+    // The guard-voice trio (idsrc digimap: DIESND 18, EVASND 19,
+    // GUTENTAGSND 8).
+    CHECK_EQ(digi_index(kDie), 18);
+    CHECK_EQ(digi_index(kEva), 19);
+    CHECK_EQ(digi_index(kGutentag), 8);
     // FM-only (no digitized form).
+    CHECK_EQ(digi_index(kHitWall), -1);  // the 1992 wall hit (ClipMove)
     CHECK_EQ(digi_index(kAtkKnife), -1);
     CHECK_EQ(digi_index(kSelectWpn), -1);
     CHECK_EQ(digi_index(kNoWay), -1);
@@ -1025,6 +1840,14 @@ static Register r_speeds1992("1992_speeds", test_1992_speeds);
 static Register r_soft1992("1992_soft_solids", test_1992_soft_solids);
 static Register r_slide1992("1992_axis_slide", test_1992_axis_slide);
 static Register r_snd("sndnames_digimap", test_sndnames_digimap);
+static Register r_edata("1992_enemy_data", test_1992_enemy_data);
+static Register r_amach("1992_attack_machine", test_1992_attack_machine);
+static Register r_wsel("1992_weapon_select", test_1992_weapon_select);
+static Register r_kill("1992_kills_drops", test_1992_kills_drops);
+static Register r_bonus("1992_get_bonus", test_1992_get_bonus);
+static Register r_extra("1992_extra_man", test_1992_extra_man);
+static Register r_face("1992_face", test_1992_face);
+static Register r_determ("1992_determinism", test_1992_determinism);
 static void test_input_gamepad() {
     g_current = "input_gamepad";
     using namespace w3d::game::gamepad;

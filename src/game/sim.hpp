@@ -10,17 +10,30 @@
 //     ymove = -(speed * sintable[a]) >> 16 (FixedByFrac, 1992
 //     WL_DRAW.C / EXE 0xEBCF byte-verified)
 //   - ClipMove: try x+y, else try x, else try y, else keep (wall hit
-//     emits SfxPushwall = the original's HALTSND)
+//     emits kHalt = the original's HALTSND)
 //   - TryMove: the player's ±PLAYERSIZE box must be free of solid
 //     (non-door) cells; closed doors and living enemies block when
 //     within MINACTORDIST (1 cell) on BOTH axes (original soft-solids)
-// The tick order (actors, door timers, pushwall timers, movement,
-// activate, shoot, weapon cooldown) is the reference engine's update()
-// port, with the movement block replaced by ControlMovement.
+//
+// WS7a: the 1992 player state machine (idsrc WL_AGENT.C / WL_STATE.C /
+// WL_ACT2.C, the 1992 id release — see docs/formats.md): health/ammo/
+// weapon/keys/score/lives, the 24-tick attack state machine
+// (attackinfo[4][4]), the 1992 target projection (TransformActor) and
+// damage tables, enemy hit points by difficulty, kill points and drops,
+// the 1992 bonus dispatch (GetBonus), and the face timer (UpdateFace).
+// All randomness is the 1992 US_RndT (ID_US_A.ASM table-driven PRNG)
+// with a FIXED seed — the 1992 game seeded it from the system clock,
+// which broke run-to-run determinism; our sim trades that one byte of
+// fidelity for reproducible goldens (documented in docs/formats.md).
+//
+// The tick order (actors, door timers, pushwall timers, then the 1992
+// player state) is the reference update() port: T_Player does
+// UpdateFace, CheckWeaponChange, Cmd_Use, Cmd_Fire, ControlMovement;
+// T_Attack does UpdateFace, ControlMovement, attack dispatch.
 //
 // Determinism: pure integer arithmetic in fixed order (the trig tables
 // are built from the 1992 source formula with float32 angle
-// accumulation), no randomness, no time, no unordered containers.
+// accumulation), no time, no unordered containers.
 // tick_line() is the golden-fixture output.
 #pragma once
 
@@ -46,11 +59,73 @@ inline constexpr int kAngleScale = 20;  // ANGLESCALE = ANGLESTEP/18
 inline constexpr int kAngleStep = 360;  // ANGLESTEP (full circle, degrees)
 inline constexpr int kControlClamp = 100;  // |controlx|,|controly| <= 100/tic
 inline constexpr std::int32_t kMaxSpeed = 0xAFFF;  // MINDIST*2-1 Thrust clamp
-// Frozen reference constants (doors, animations, weapon, shooting).
+// Frozen reference constants (doors, animations).
 inline constexpr int kDoorTicks = 64;      // door open/close duration
 inline constexpr int kAnimTicks = 8;       // sprite frames per animation step
-inline constexpr int kWeaponCooldown = 24; // 4 weapon frames x 6 ticks
-inline constexpr double kShotSpread = 0.3; // |ry| limit for a hit
+// Drop cap: the frame buffer holds kMaxSprites (256) sprite records; the
+// 1992's own MAXSTATS is 400, but beyond 256 our renderer cannot show the
+// extras, so kill drops stop there (documented in docs/formats.md).
+inline constexpr int kMaxActors = 256;
+
+// 1992 player / run state (idsrc WL_AGENT.C, WL_STATE.C, WL_GAME.C,
+// WL_MAIN.C).
+inline constexpr int kStartHealth = 100;    // level start (WL_GAME.C)
+inline constexpr int kStartAmmo = 8;        // STARTAMMO
+inline constexpr int kAmmoMax = 99;         // GiveAmmo cap
+inline constexpr int kLivesNew = 3;         // new game (WL_MAIN.C)
+inline constexpr int kLivesMax = 9;         // GiveExtraMan cap
+inline constexpr int kExtraPoints = 40000;  // EXTRAPOINTS
+// 1992 weapons (wp_ enum, WL_DEF.H): keys 1..4 select these.
+inline constexpr int kWpKnife = 0, kWpPistol = 1,
+                     kWpMachinegun = 2, kWpChaingun = 3;
+inline constexpr int kNumWeapons = 4;
+// 1992 shoot projection (idsrc WL_MAIN.C CalcProjection / WL_DRAW.C
+// TransformActor, at the logical 320x200 view):
+//   viewx = centerx + ny*scale/nx,  scale = halfview*(FOCALLENGTH+MINDIST)/(VIEWGLOBAL/2)
+//   = 160 * (0x5700+0x5800) / 32768 = 218 (integer division),
+//   shootdelta = viewwidth/10 = 32,  ACTORSIZE = 0x4000, MINDIST = 0x5800.
+inline constexpr std::int32_t kShootScale = 218;
+inline constexpr std::int32_t kShootDelta = 32;
+inline constexpr std::int32_t kActorSize = 0x4000;  // ACTORSIZE
+inline constexpr std::int32_t kMindist = 0x5800;    // MINDIST (16.16)
+inline constexpr std::int32_t kKnifeRange = 0x18000;  // 1.5 cells (16.16)
+
+// Difficulty: see actors.hpp (1992 gamestate.difficulty; the config's
+// 0 recruit / 1 regular / 2 hardcore selects the starthitpoints row,
+// idsrc WL_ACT2.C).
+
+// Run-wide state (persists across levels in one play session).
+struct RunState {
+    int lives = kLivesNew;
+    int score = 0;
+    int nextextra = kExtraPoints;
+};
+
+// Player state visible to the app (WS7b HUD). Mirrors the 1992
+// gamestate fields the status bar reads.
+struct PlayerState {
+    int health = kStartHealth;
+    int ammo = kStartAmmo;
+    int weapon = kWpPistol;
+    int bestweapon = kWpPistol;
+    int chosenweapon = kWpPistol;
+    int weaponframe = 0;    // 0 = ready pose, 1..4 = attack frames
+    int keys = 0;           // bits: 1 = gold, 2 = silver (1992 keys mask)
+    int faceframe = 0;      // 0 or 1 (1992 US_RndT()>>6)
+    bool faceGatling = false;  // GOTGATLING face shown (chaingun pickup)
+};
+
+// Per-tick construction context for the 1992 state machine. The app
+// carries run/player across level rebuilds (the 1992 gamestate persists
+// across levels within a run; only a new game / death resets it — see
+// docs/formats.md).
+struct SimContext {
+    RunState run{};
+    PlayerState player{};  // 1992 new-game defaults on a fresh run
+    Difficulty difficulty = Difficulty::kNormal;
+    int map_index = 0;  // episode-local map number, 0-based (1992 mapon)
+    bool sod = false;   // Spear of Destiny episode (A_DeathScream maps)
+};
 
 // Per-tick player input (1992 PollControls + our keymap superset).
 struct SimInput {
@@ -66,7 +141,10 @@ struct SimInput {
     // keyboard controlx before the ±100 clamp.
     std::int16_t mouse_turn = 0;
     bool activate = false;  // use: open/close door, push wall, exit elevator
-    bool shoot = false;     // fire
+    bool shoot = false;     // fire (one-shot: key-down edge / click)
+    bool shoot_held = false;  // fire button held (1992 bt_attack hold:
+                              // chaingun auto-fire checks this)
+    int selectweapon = -1;  // one-shot: 1992 keys 1..4 -> weapon 0..3
 };
 
 struct Score {
@@ -78,6 +156,7 @@ struct Score {
 class Simulation {
 public:
     explicit Simulation(Level level);
+    Simulation(Level level, const SimContext& ctx);
 
     // Advance one tick. No-ops (player frozen) once level_completed().
     void tick(const SimInput& in);
@@ -93,17 +172,22 @@ public:
     // screen-down). Exposed for pose goldens and the WS7 HUD.
     [[nodiscard]] int angle() const { return angle_; }
     [[nodiscard]] int angle_frac() const { return anglefrac_; }
-    [[nodiscard]] bool gold_key() const { return gold_; }
-    [[nodiscard]] bool silver_key() const { return silver_; }
+    [[nodiscard]] bool gold_key() const { return (player_.keys & 1) != 0; }
+    [[nodiscard]] bool silver_key() const { return (player_.keys & 2) != 0; }
     [[nodiscard]] const Level& level() const { return level_; }
     [[nodiscard]] const Score& score() const { return score_; }
+    [[nodiscard]] const RunState& run() const { return run_; }
+    [[nodiscard]] const PlayerState& player() const { return player_; }
+    [[nodiscard]] int weapon() const { return player_.weapon; }
+    [[nodiscard]] int weaponframe() const { return player_.weaponframe; }
+    [[nodiscard]] bool attack_active() const { return in_attack_; }
+    [[nodiscard]] Difficulty difficulty() const { return difficulty_; }
     [[nodiscard]] bool level_completed() const { return completed_; }
     [[nodiscard]] int alive_enemies() const;
     [[nodiscard]] int active_doors() const { return static_cast<int>(door_timers_.size()); }
     [[nodiscard]] int active_pushwalls() const {
         return static_cast<int>(wall_timers_.size());
     }
-    [[nodiscard]] int weapon_cooldown() const { return weapon_ticks_; }
     [[nodiscard]] int thing_count() const;  // not-yet-removed actors
 
     // ---- Audio/sim events (WS5) ----
@@ -180,10 +264,20 @@ private:
     std::int32_t px_ = 0, py_ = 0;  // 16.16: high word = tile
     int angle_ = 0;     // 1992 view angle [0,360)
     int anglefrac_ = 0; // turn remainder, units of 1/20 degree
-    bool gold_ = false, silver_ = false;
     Score score_;
     bool completed_ = false;
-    int weapon_ticks_ = 0;  // 0 = ready to fire
+
+    // WS7a: 1992 player / run state.
+    RunState run_;
+    Difficulty difficulty_ = Difficulty::kNormal;
+    PlayerState player_;
+    int attackframe_ = 0;   // 0..3 into attackinfo[weapon]
+    int attackcount_ = 0;   // ticks until the next attack step
+    bool in_attack_ = false;  // 1992 s_attack state
+    int facecount_ = 0;   // 1992 face timer
+    int mapon_ = 0;       // 1992 mapon (episode-local, 0-based)
+    bool spear_ = false;
+    int rndindex_ = 0;    // 1992 US_RndT state (fixed seed: deterministic)
 
     std::vector<DoorTimer> door_timers_;
     std::vector<WallTimer> wall_timers_;
@@ -205,10 +299,34 @@ private:
     void clip_move(std::int32_t xmove, std::int32_t ymove);
     void collect_cell(int cx, int cy);
     void do_activate();
-    void do_shoot();
     void update_actors();
     void update_door_timers();
     void update_wall_timers();
+
+    // WS7a: 1992 player state machine (idsrc WL_AGENT.C / WL_STATE.C /
+    // WL_ACT2.C).
+    [[nodiscard]] int rnd8();
+    void update_face();
+    void check_weapon_change(int sel);
+    void start_attack();
+    void update_attack(bool fire_held);
+    [[nodiscard]] const Actor* find_shoot_target(std::int32_t* out_nx,
+                                                 bool check_wall) const;
+    void gun_attack();
+    void knife_attack();
+    void damage_actor(Actor* a, int damage);
+    void kill_actor(Actor* a);
+    // 1992 A_DeathScream, in full: performs the US_RndT draws in the
+    // 1992 call order (easter-egg draw on the egg maps, then the guard
+    // table draw) and returns the soundname to emit.
+    [[nodiscard]] int death_scream_sound(const Actor& a);
+    void get_bonus(Actor& a);
+    void heal_self(int points);
+    void give_ammo(int n);
+    void give_weapon(int weapon);
+    void give_key(int key);
+    void give_points(int points);
+    void give_extra_man();
 };
 
 // Deterministic "walk each map" input script used by the Phase 2 acceptance

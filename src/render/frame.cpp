@@ -562,22 +562,15 @@ void build_sprites(Frame& f, const Simulation& sim, std::uint32_t scale) {
 
 }  // namespace
 
-std::uint32_t weapon_sprite(int cooldown_ticks, int prev_cooldown) {
-    // The sim counter (set to 24 on the firing tick, decremented at the end
-    // of that tick) reads 23,22,...,1,0 and then stays 0. The reference
-    // weapon animation shows 421 for six ticks (counter 23..18), 422 for six
-    // (17..12), 423 for six (11..6), 424 for six (5..0, the last one being
-    // the counter's 1 -> 0 transition) and 421 afterwards. The 1 -> 0
-    // transition is what separates the last 424 frame from the rest.
-    if (cooldown_ticks <= 0)
-        return prev_cooldown == 1 ? 424 : 421;
-    if (cooldown_ticks <= 5)
-        return 424;
-    if (cooldown_ticks <= 11)
-        return 423;
-    if (cooldown_ticks <= 17)
-        return 422;
-    return 421;
+std::uint32_t weapon_view_sprite(int weapon, int weaponframe) {
+    // 1992 weapon view sprites (renderings verified, scratch w3d_ref):
+    // knife 416..420, pistol 421..425, MG 426..430, chaingun 431..435 —
+    // base 416 + 5*w plus the attackinfo frame (0 = ready). The 1992
+    // derives the frame from attackinfo[weapon][attackframe] each tick
+    // (T_Attack), so the sim's weaponframe IS the sprite frame.
+    const int w = std::clamp(weapon, 0, 3);
+    const int fr = std::clamp(weaponframe, 0, 4);
+    return static_cast<std::uint32_t>(416 + 5 * w + fr);
 }
 
 void update_flash(Flash& fl, int event) {
@@ -625,8 +618,8 @@ void effective_palette(const Flash& fl,
 
 void build_frame(Frame& f, const Simulation& sim,
                  const std::array<Frame::ActorSnap, kMaxSprites>& prev_snap,
-                 int prev_snap_count, int prev_weapon_cooldown, int weapon_shift,
-                 std::uint32_t scale) {
+                 int prev_snap_count, int weapon, int weaponframe,
+                 int weapon_shift, std::uint32_t scale) {
     scale = std::clamp<std::uint32_t>(scale, 1, kMaxScale);
     f.scale = scale;
     const auto& level = sim.level();
@@ -635,10 +628,8 @@ void build_frame(Frame& f, const Simulation& sim,
     f.py = sim.y();
     f.pdx = sim.dx();
     f.pdy = sim.dy();
-    const int ws = static_cast<int>(
-                       weapon_sprite(sim.weapon_cooldown(), prev_weapon_cooldown)) +
-                   weapon_shift;
-    f.weapon_sprite = static_cast<std::uint32_t>(ws);
+    f.weapon_sprite = weapon_view_sprite(weapon, weaponframe) +
+                      static_cast<std::uint32_t>(weapon_shift);
 
     for (std::size_t i = 0; i < 4096; ++i) {
         f.plane0[i] = level.plane0[i];

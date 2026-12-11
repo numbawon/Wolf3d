@@ -1,10 +1,26 @@
-// w3d game/sim.cpp — headless simulation (1992 integer-angle movement
-// model, reference port for doors/pushwalls/shooting).
+// w3d game/sim.cpp — headless deterministic game simulation.
+//
+// Movement: the 1992 integer-angle sim (byte-verified against WOLF3D.EXE,
+// see the header). Player state (WS7a): the 1992 state machine verbatim
+// (idsrc WL_AGENT.C / id_WL_STATE.C / WL_ACT2.C / WL_DRAW.C): health/
+// ammo/weapon/keys/score/lives, the attackinfo[4][4] attack state
+// machine, the 1992 target projection (TransformActor) with the LOS
+// simplification (docs/formats.md), damage by Chebyshev tile distance
+// with the non-combat double-damage fudge, enemy hit points by
+// difficulty, kill points, drops, the 1992 GetBonus dispatch, the face
+// timer (UpdateFace) and the A_DeathScream timing (die1 state exit
+// action, delayed by the die1 tictime; schabbs/realHitler additionally
+// scream explicitly on the kill tick, exactly as the 1992 KillActor
+// does). All randomness is the 1992 US_RndT table PRNG with a FIXED
+// seed (index starts 0; the 1992 seeded it from the system clock — we
+// trade that one byte for reproducible goldens, docs/formats.md).
 #include "game/sim.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+
+#include "game/sndnames.hpp"
 
 namespace w3d::game {
 
@@ -28,6 +44,92 @@ std::int32_t fixed_by_frac(std::int32_t a, std::int32_t b) {
 // 1992 door-close guard (reference door logic, frozen): a closing door
 // refuses to shut on the player within this distance of the cell edge.
 constexpr double kDoorCloseGuard = 0.25;
+
+// 1992 US_RndT table (idsrc id_ID_US_A.ASM rndtable, 256 bytes verbatim).
+// US_RndT post-increments rndindex (mod 256) then reads — the first draw
+// from a zeroed index is table[1].
+constexpr std::uint8_t kRndTable[256] = {
+    0,   8,   109, 220, 222, 241, 149, 107, 75,  248, 254, 140, 16,  66,
+    74,  21,  211, 47,  80,  242, 154, 27,  205, 128, 161, 89,  77,  36,
+    95,  110, 85,  48,  212, 140, 211, 249, 22,  79,  200, 50,  28,  188,
+    52,  140, 202, 120, 68,  145, 62,  70,  184, 190, 91,  197, 152, 224,
+    149, 104, 25,  178, 252, 182, 202, 182, 141, 197, 4,   81,  181, 242,
+    145, 42,  39,  227, 156, 198, 225, 193, 219, 93,  122, 175, 249, 0,
+    175, 143, 70,  239, 46,  246, 163, 53,  163, 109, 168, 135, 2,   235,
+    25,  92,  20,  145, 138, 77,  69,  166, 78,  176, 173, 212, 166, 113,
+    94,  161, 41,  50,  239, 49,  111, 164, 70,  60,  2,   37,  171, 75,
+    136, 156, 11,  56,  42,  146, 138, 229, 73,  146, 77,  61,  98,  196,
+    135, 106, 63,  197, 195, 86,  96,  203, 113, 101, 170, 247, 181, 113,
+    80,  250, 108, 7,   255, 237, 129, 226, 79,  107, 112, 166, 103, 241,
+    24,  223, 239, 120, 198, 58,  60,  82,  128, 3,   184, 66,  143, 224,
+    145, 224, 81,  206, 163, 45,  63,  90,  168, 114, 59,  33,  159, 95,
+    28,  139, 123, 98,  125, 196, 15,  70,  194, 253, 54,  14,  109, 226,
+    71,  17,  161, 93,  186, 87,  244, 138, 20,  52,  123, 251, 26,  36,
+    17,  46,  52,  231, 232, 76,  31,  221, 84,  37,  216, 165, 212, 106,
+    197, 242, 98,  43,  39,  175, 254, 145, 190, 84,  118, 222, 187, 136,
+    120, 163, 236, 249,
+};
+
+// 1992 attackinfo (idsrc WL_AGENT.C — identical in WOLF3D.EXE):
+// {tics, attack, frame} per weapon, 4 steps of 6 tics each.
+//   attack: -1 = end of the sequence (restore weapon), 0 = nothing,
+//   1 = gun fire, 2 = knife strike, 3 = MG auto (jump to step 0 if held),
+//   4 = chaingun step (fall through to fire; jump to step 0 if held).
+// The MG fires repeatedly while held (case 3); the chaingun burst-fires
+// twice per tap (case 4 falls through to case 1) and repeats while held.
+struct AtkInfo {
+    int tics;
+    int attack;
+    int frame;
+};
+constexpr AtkInfo kAttackInfo[kNumWeapons][4] = {
+    {{6, 0, 1}, {6, 2, 2}, {6, 0, 3}, {6, -1, 4}},  // knife
+    {{6, 0, 1}, {6, 1, 2}, {6, 0, 3}, {6, -1, 4}},  // pistol
+    {{6, 0, 1}, {6, 1, 2}, {6, 3, 3}, {6, -1, 4}},  // machine gun
+    {{6, 0, 1}, {6, 1, 2}, {6, 4, 3}, {6, -1, 4}},  // chaingun
+};
+
+// 1992 A_DeathScream easter-egg class set (mutant/guard/officer/ss/dog).
+bool easter_scream_class(EnemyType t) {
+    switch (t) {
+        case EnemyType::kZombie:
+        case EnemyType::kGuard:
+        case EnemyType::kOfficer:
+        case EnemyType::kSS:
+        case EnemyType::kDog:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// 1992 A_DeathScream local (SD_PlaySound, not PlaySoundLocActor) classes:
+// the scream plays at the player's position, no panning.
+bool local_scream_class(EnemyType t) {
+    switch (t) {
+        case EnemyType::kHans:
+        case EnemyType::kSchabbs:
+        case EnemyType::kFakeHitler:
+        case EnemyType::kHitler:
+        case EnemyType::kGretel:
+        case EnemyType::kOtto:
+        case EnemyType::kFettgesicht:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// 1992 PlaceItemType: the drop item's map value (its def/sprite) — the
+// statinfo entry whose type matches the item (idsrc id_WL_ACT1.C).
+std::uint16_t drop_map_value(Bonus b) {
+    switch (b) {
+        case Bonus::kClip2: return 49;      // clip sprite, +4 effect
+        case Bonus::kMachinegun: return 50;
+        case Bonus::kKey1: return 43;
+        default: return 0;
+    }
+}
 
 }  // namespace
 
@@ -78,7 +180,15 @@ double Simulation::dy() const {
 }
 
 Simulation::Simulation(Level level)
-    : level_(std::move(level)) {
+    : Simulation(std::move(level), SimContext{}) {}
+
+Simulation::Simulation(Level level, const SimContext& ctx)
+    : level_(std::move(level)),
+      run_(ctx.run),
+      difficulty_(ctx.difficulty),
+      player_(ctx.player),
+      mapon_(ctx.map_index),
+      spear_(ctx.sod) {
     px_ = static_cast<std::int32_t>(
         std::llround(level_.px * static_cast<double>(kTileGlobal)));
     py_ = static_cast<std::int32_t>(
@@ -98,6 +208,10 @@ Simulation::Simulation(Level level)
             if (90 <= m0 && m0 <= 101)
                 door_cell_[idx] = true;
         }
+    // 1992 SpawnStand/Spawn*: hit points from the difficulty table.
+    for (auto& a : level_.actors)
+        if (a.def && a.def->killable && a.alive)
+            a.hitpoints = enemy_hitpoints(a.def->enemy, difficulty_);
 }
 
 // Emit one discrete event for the app to handle (audio, messages, rumble).
@@ -116,22 +230,38 @@ void Simulation::update_actors() {
     for (auto& a : level_.actors) {
         if (a.removed)
             continue;
-        if (!a.animating)
-            continue;
-        a.anim_timer += 1;
-        if (a.anim_timer < kAnimTicks)
-            continue;
-        a.anim_timer = 0;
-        if (a.anim_frame >= a.anim_frames - 1) {
-            if (a.anim_loop) {
-                a.anim_frame = 0;
-            } else {
-                a.animating = false;  // stays on the final frame
+        if (a.animating) {
+            a.anim_timer += 1;
+            if (a.anim_timer >= kAnimTicks) {
+                a.anim_timer = 0;
+                if (a.anim_frame >= a.anim_frames - 1) {
+                    if (a.anim_loop) {
+                        a.anim_frame = 0;
+                    } else {
+                        a.animating = false;  // stays on the final frame
+                    }
+                } else {
+                    a.anim_frame += 1;
+                }
+                a.sprite = a.anim_sprites[a.anim_frame];
             }
-        } else {
-            a.anim_frame += 1;
         }
-        a.sprite = a.anim_sprites[a.anim_frame];
+        // 1992 death scream: the die1 state's exit action, delayed by the
+        // die1 tictime (set on the kill tick; ticks down once per actor
+        // pass, so it fires `t` ticks after the kill).
+        if (!a.alive && a.scream_ticks > 0) {
+            a.scream_ticks -= 1;
+            if (a.scream_ticks == 0) {
+                a.scream_ticks = -1;
+                const int snd = death_scream_sound(a);
+                if (snd >= 0) {
+                    if (local_scream_class(a.def->enemy))
+                        emit(Event::SfxSound, snd, x(), y());  // local
+                    else
+                        emit(Event::SfxSound, snd, a.wx(), a.wy());
+                }
+            }
+        }
     }
 }
 
@@ -358,12 +488,12 @@ bool Simulation::try_move() const {
     return true;
 }
 
-// ClipMove (WOLF3D.EXE 0x1292D; Spear wl_agent.c ClipMove, Spear-exact):
-// try x+y, then x alone, then y alone, else keep the old position. The
-// rejected combined move emits the wall-hit sound (the 1992 binary plays
-// HALTSND = PCM 0 — the original's "Halt!" — when no sound is already
-// playing; the sim emits per blocked move and the app dedupes). The
-// noclip branch is not modeled (no noclip in the sim).
+// ClipMove (idsrc WL_AGENT.C; WOLF3D.EXE 0x1292D): try x+y, then x alone,
+// then y alone, else keep the old position. The rejected combined move
+// plays HITWALLSND when no sound is already playing (SD_SoundPlaying
+// gate — the sim emits per blocked move and the app dedupes). The
+// noclip branch is not modeled (no noclip in the sim). Note: HALTSND is
+// the guard's FirstSighting shout (enemy AI), not the wall hit.
 void Simulation::clip_move(std::int32_t xmove, std::int32_t ymove) {
     const std::int32_t basex = px_;
     const std::int32_t basey = py_;
@@ -371,7 +501,7 @@ void Simulation::clip_move(std::int32_t xmove, std::int32_t ymove) {
     py_ = basey + ymove;
     if (try_move())
         return;
-    emit(Event::SfxPushwall, 5, x(), y());
+    emit(Event::SfxSound, kHitWall, x(), y());
     px_ = basex + xmove;
     py_ = basey;
     if (try_move())
@@ -386,6 +516,98 @@ void Simulation::clip_move(std::int32_t xmove, std::int32_t ymove) {
 
 // ------------------------------------------------------------- things
 
+// 1992 GetBonus (idsrc WL_AGENT.C), dispatching on the actor's OWN
+// bonus field (a dropped clip2 carries kClip2 although it renders as
+// the clip sprite). Items whose effect cannot be applied STAY (early
+// return, exactly like the 1992).
+void Simulation::get_bonus(Actor& a) {
+    const double wx = static_cast<double>(a.x) + 0.5;
+    const double wy = static_cast<double>(a.y) + 0.5;
+    switch (a.bonus) {
+        case Bonus::kFirstAid:
+            if (player_.health == 100)
+                return;
+            emit(Event::SfxSound, kHealth2, wx, wy);
+            heal_self(25);
+            break;
+        case Bonus::kKey1:
+        case Bonus::kKey2:
+            give_key(static_cast<int>(a.bonus) - static_cast<int>(Bonus::kKey1));
+            emit(Event::SfxSound, kGetKey, wx, wy);
+            break;
+        case Bonus::kCross:
+            emit(Event::SfxSound, kBonus1, wx, wy);
+            give_points(100);
+            score_.treasures += 1;
+            break;
+        case Bonus::kChalice:
+            emit(Event::SfxSound, kBonus2, wx, wy);
+            give_points(500);
+            score_.treasures += 1;
+            break;
+        case Bonus::kBible:
+            emit(Event::SfxSound, kBonus3, wx, wy);
+            give_points(1000);
+            score_.treasures += 1;
+            break;
+        case Bonus::kCrown:
+            emit(Event::SfxSound, kBonus4, wx, wy);
+            give_points(5000);
+            score_.treasures += 1;
+            break;
+        case Bonus::kClip:
+            if (player_.ammo == kAmmoMax)
+                return;
+            emit(Event::SfxSound, kGetAmmo, wx, wy);
+            give_ammo(8);
+            break;
+        case Bonus::kClip2:
+            if (player_.ammo == kAmmoMax)
+                return;
+            emit(Event::SfxSound, kGetAmmo, wx, wy);
+            give_ammo(4);
+            break;
+        case Bonus::kMachinegun:
+            emit(Event::SfxSound, kGetMachine, wx, wy);
+            give_weapon(kWpMachinegun);
+            break;
+        case Bonus::kChaingun:
+            emit(Event::SfxSound, kGetGatling, wx, wy);
+            give_weapon(kWpChaingun);
+            facecount_ = 0;
+            player_.faceGatling = true;  // GOTGATLING face (WS7a model)
+            break;
+        case Bonus::kFullHeal:
+            emit(Event::SfxSound, kBonus1Up, wx, wy);
+            heal_self(99);
+            give_ammo(25);
+            give_extra_man();
+            score_.treasures += 1;
+            break;
+        case Bonus::kFood:
+            if (player_.health == 100)
+                return;
+            emit(Event::SfxSound, kHealth1, wx, wy);
+            heal_self(10);
+            break;
+        case Bonus::kAlpo:
+            if (player_.health == 100)
+                return;
+            emit(Event::SfxSound, kHealth1, wx, wy);
+            heal_self(4);
+            break;
+        case Bonus::kGibs:
+            if (player_.health > 10)
+                return;
+            emit(Event::SfxSound, kSlurpie, wx, wy);
+            heal_self(1);
+            break;
+        default:
+            return;  // no bonus: the item is inert
+    }
+    a.removed = true;  // 1992: check->shapenum = -1
+}
+
 void Simulation::collect_cell(int cx, int cy) {
     if (cx < 0 || cy < 0 || cx >= w3d::kMapSide || cy >= w3d::kMapSide)
         return;
@@ -395,18 +617,356 @@ void Simulation::collect_cell(int cx, int cy) {
         const ActorDef* d = a.def;
         if (!d || !d->collectible)
             continue;
-        if (d->treasure) {
-            score_.treasures += 1;  // reference: sprites 31-35 (m1 52-56)
-        } else if (d->sprite == 22) {
-            gold_ = true;           // reference: gold key
-        } else if (d->sprite == 23) {
-            silver_ = true;         // reference: silver key
-        }
-        a.removed = true;
-        // WS5: pickup sound at the item's cell.
-        emit(Event::SfxPickup, 2, static_cast<double>(cx) + 0.5,
-             static_cast<double>(cy) + 0.5);
+        get_bonus(a);
     }
+}
+
+// ------------------------------------------------------------- 1992 player state
+
+// US_RndT (idsrc id_ID_US_A.ASM): post-increment the index (mod 256),
+// then read the table. Fixed seed: rndindex_ starts 0.
+int Simulation::rnd8() {
+    rndindex_ = static_cast<int>((rndindex_ + 1) & 0xFF);
+    return kRndTable[rndindex_];
+}
+
+// 1992 UpdateFace (idsrc WL_AGENT.C): facecount += tics; when
+// facecount > US_RndT(), faceframe = US_RndT()>>6 (3 remapped to 1) and
+// facecount = 0. The 1992 early-returns while the GETGATLING sound
+// plays; our pinned model (docs/formats.md): the faceGatling flag
+// suppresses the face while set, the timer keeps running, and the
+// redraw that fires clears the flag (HealSelf clears it immediately).
+void Simulation::update_face() {
+    if (player_.faceGatling) {
+        facecount_ += 1;
+        if (facecount_ > rnd8()) {
+            int f = rnd8() >> 6;
+            if (f == 3)
+                f = 1;
+            player_.faceframe = f;
+            facecount_ = 0;
+            player_.faceGatling = false;  // the face redraw clears it
+        }
+        return;
+    }
+    facecount_ += 1;
+    if (facecount_ > rnd8()) {
+        int f = rnd8() >> 6;
+        if (f == 3)
+            f = 1;
+        player_.faceframe = f;
+        facecount_ = 0;
+    }
+}
+
+// 1992 CheckWeaponChange (idsrc WL_AGENT.C): keys 1-4 select weapons
+// 0-3, but only up to bestweapon, and never while out of ammo.
+void Simulation::check_weapon_change(int sel) {
+    if (sel < 0)
+        return;
+    if (player_.ammo == 0)
+        return;  // must use knife with no ammo
+    if (sel <= player_.bestweapon)
+        player_.weapon = player_.chosenweapon = sel;
+}
+
+// 1992 Cmd_Fire (idsrc WL_AGENT.C): enter the s_attack state at step 0.
+void Simulation::start_attack() {
+    player_.weaponframe = 0;
+    in_attack_ = true;
+    attackframe_ = 0;
+    attackcount_ = kAttackInfo[player_.weapon][0].tics;
+    player_.weaponframe = kAttackInfo[player_.weapon][0].frame;
+}
+
+// 1992 T_Attack (idsrc WL_AGENT.C), verbatim port. The post-switch
+// increments ALWAYS run (the no-ammo case 1 path advances attackframe
+// twice, exactly as the 1992).
+void Simulation::update_attack(bool fire_held) {
+    attackcount_ -= 1;
+    while (attackcount_ <= 0) {
+        const AtkInfo& cur = kAttackInfo[player_.weapon][attackframe_];
+        switch (cur.attack) {
+            case -1:
+                in_attack_ = false;
+                if (player_.ammo == 0) {
+                    player_.weapon = kWpKnife;
+                } else if (player_.weapon != player_.chosenweapon) {
+                    player_.weapon = player_.chosenweapon;
+                }
+                attackframe_ = player_.weaponframe = 0;
+                return;
+            case 4:  // chaingun: jump to step 0 if held, then fall
+                     // through and fire
+                if (player_.ammo == 0)
+                    break;
+                if (fire_held)
+                    attackframe_ -= 2;
+            case 1:  // gun fire
+                if (player_.ammo == 0) {
+                    // can only happen with the chaingun
+                    attackframe_ += 1;
+                    break;
+                }
+                gun_attack();
+                player_.ammo -= 1;
+                break;
+            case 2:  // knife strike
+                knife_attack();
+                break;
+            case 3:  // MG: repeat step 0 while held
+                if (player_.ammo != 0 && fire_held)
+                    attackframe_ -= 2;
+                break;
+            default:  // 0: nothing
+                break;
+        }
+        attackcount_ += kAttackInfo[player_.weapon][attackframe_].tics;
+        attackframe_ += 1;
+        player_.weaponframe = kAttackInfo[player_.weapon][attackframe_].frame;
+    }
+}
+
+// 1992 TransformActor target projection (idsrc WL_DRAW.C): the closest
+// killable, on-screen (|viewx - centerx| < shootdelta) actor whose
+// fudged focal distance nx = gx*viewcos - gy*viewsin - ACTORSIZE is
+// >= MINDIST. The 1992 CheckLine (per-target wall trace) is the
+// documented LOS simplification: nx must be in front of the CENTER
+// RAY's first wall (guns only; the 1992 knife has no wall check at
+// all). Returns the target (list order wins exact ties) and its nx.
+const Actor* Simulation::find_shoot_target(std::int32_t* out_nx,
+                                           bool check_wall) const {
+    const double px = x(), py = y();
+    const double pdx = dx(), pdy = dy();
+    const std::int32_t c = trig_.cost(angle_);  // viewcos
+    const std::int32_t s = trig_.sin[angle_];   // viewsin
+    const int64_t px16 = px_;
+    const int64_t py16 = py_;
+    const int64_t wall16 = static_cast<int64_t>(
+        ray_distance(px, py, pdx, pdy) * static_cast<double>(kTileGlobal));
+    const Actor* best = nullptr;
+    std::int32_t best_nx = 0;
+    for (const auto& a : level_.actors) {
+        if (a.removed || !a.alive || !a.def || !a.def->killable)
+            continue;
+        // 16.16 offsets from the focal point (the player); the map is
+        // 64x64, so they always fit the 1992's int32 (16.16) arithmetic.
+        const std::int32_t gx =
+            static_cast<std::int32_t>(
+                static_cast<std::int32_t>(a.x) * kTileGlobal + kTileGlobal /
+                    2 -
+                px16);
+        const std::int32_t gy =
+            static_cast<std::int32_t>(
+                static_cast<std::int32_t>(a.y) * kTileGlobal + kTileGlobal /
+                    2 -
+                py16);
+        // FixedByFrac per term, exactly as the 1992 (independent 16x16
+        // multiplies, high word kept).
+        const int64_t nx = static_cast<int64_t>(fixed_by_frac(gx, c)) -
+                           static_cast<int64_t>(fixed_by_frac(gy, s)) -
+                           kActorSize;
+        if (nx < kMindist)
+            continue;  // too close (1992: no transform, skipped)
+        const int64_t ny = static_cast<int64_t>(fixed_by_frac(gy, c)) +
+                           static_cast<int64_t>(fixed_by_frac(gx, s));
+        // viewx = centerx + ny*scale/nx (C integer arithmetic; nx > 0).
+        const int64_t off = (ny * kShootScale) / nx;
+        if (off <= -kShootDelta || off >= kShootDelta)
+            continue;  // off screen
+        if (check_wall && nx >= wall16)
+            continue;  // behind the center ray's first wall
+        if (!best || nx < best_nx) {
+            best = &a;
+            best_nx = static_cast<std::int32_t>(nx);
+        }
+    }
+    if (out_nx)
+        *out_nx = best_nx;
+    return best;
+}
+
+// 1992 GunAttack (idsrc WL_AGENT.C): weapon sound, closest on-screen
+// target with the LOS gate, then damage by Chebyshev tile distance:
+//   d<2: rnd/4; d<4: rnd/6; else miss if rnd/12 < d, else rnd/6.
+void Simulation::gun_attack() {
+    const double px = x(), py = y();
+    switch (player_.weapon) {
+        case kWpPistol:
+            emit(Event::SfxSound, kAtkPistol, px, py);
+            break;
+        case kWpMachinegun:
+            emit(Event::SfxSound, kAtkMachineGun, px, py);
+            break;
+        case kWpChaingun:
+            emit(Event::SfxSound, kAtkGatling, px, py);
+            break;
+        default:
+            break;
+    }
+    std::int32_t nx = 0;
+    const Actor* t = find_shoot_target(&nx, true);
+    if (!t)
+        return;  // all missed
+    const int ptx = static_cast<int>(px_ >> kTileShift);
+    const int pty = static_cast<int>(py_ >> kTileShift);
+    const int dx = t->x > static_cast<std::uint16_t>(ptx) ?
+                       static_cast<int>(t->x) - ptx : ptx - static_cast<int>(t->x);
+    const int dy = t->y > static_cast<std::uint16_t>(pty) ?
+                       static_cast<int>(t->y) - pty : pty - static_cast<int>(t->y);
+    const int dist = dx > dy ? dx : dy;  // Chebyshev, 1992
+    int damage = 0;
+    if (dist < 2) {
+        damage = rnd8() / 4;
+    } else if (dist < 4) {
+        damage = rnd8() / 6;
+    } else {
+        if (rnd8() / 12 < dist)
+            return;  // missed (ammo already spent)
+        damage = rnd8() / 6;
+    }
+    damage_actor(const_cast<Actor*>(t), damage);
+}
+
+// 1992 KnifeAttack (idsrc WL_AGENT.C): sound first, closest on-screen
+// target (NO wall check — the 1992 knife stabs through walls), range
+// 0x18000 on the fudged focal distance, damage rnd >> 4.
+void Simulation::knife_attack() {
+    emit(Event::SfxSound, kAtkKnife, x(), y());
+    std::int32_t nx = 0;
+    const Actor* t = find_shoot_target(&nx, false);
+    if (!t || nx > kKnifeRange)
+        return;  // missed
+    damage_actor(const_cast<Actor*>(t), rnd8() >> 4);
+}
+
+// 1992 DamageActor (idsrc id_WL_STATE.C): double damage against an
+// actor that is not in attack mode. Our enemies never enter combat
+// mode (no enemy AI), so the fudge is always on (docs/formats.md).
+// Pain states are visual-only in the 1992 and are not modeled.
+void Simulation::damage_actor(Actor* a, int damage) {
+    damage <<= 1;
+    a->hitpoints -= damage;
+    if (a->hitpoints <= 0)
+        kill_actor(a);
+}
+
+// 1992 KillActor (idsrc id_WL_STATE.C): GivePoints, the die1 state
+// (scream delayed by the die1 tictime via the state's exit action),
+// the drop (PlaceItemType — capped at kMaxActors, our render-bound),
+// the explicit schabbs/realHitler scream (the 1992 calls A_DeathScream
+// directly here, in addition to the die1 exit action), killcount, and
+// the corpse (alive=false, death animation; the 1992 die chain ends in
+// a self-looping final frame, so the corpse stays).
+void Simulation::kill_actor(Actor* a) {
+    const EnemyType t = a->def->enemy;
+    give_points(enemy_kill_points(t));
+    a->scream_ticks = enemy_scream_ticks(t);
+    if (t == EnemyType::kSchabbs || t == EnemyType::kHitler) {
+        // 1992 KillActor's explicit A_DeathScream (kill tick).
+        const int snd = death_scream_sound(*a);
+        if (snd >= 0) {
+            if (local_scream_class(t))
+                emit(Event::SfxSound, snd, x(), y());
+            else
+                emit(Event::SfxSound, snd, a->wx(), a->wy());
+        }
+    }
+    const Bonus drop = enemy_drop(t, player_.bestweapon);
+    if (drop != Bonus::kNone &&
+        static_cast<int>(level_.actors.size()) < kMaxActors) {
+        const std::uint16_t mv = drop_map_value(drop);
+        Actor d;
+        d.x = a->x;
+        d.y = a->y;
+        d.def = &classify_actor(mv);
+        d.sprite = d.def->sprite;
+        d.bonus = drop;  // instance effect (clip2 != the def's clip)
+        d.alive = true;
+        level_.actors.push_back(d);
+    }
+    score_.kills += 1;
+    a->alive = false;  // no longer shootable / blocking
+    // Death animation (reference frame rate: 8 ticks per frame).
+    a->animating = true;
+    a->anim_loop = false;
+    a->anim_frame = 0;
+    a->anim_timer = 0;
+    a->anim_frames = a->def->death_frames;
+    for (int f = 0; f < a->def->death_frames; ++f)
+        a->anim_sprites[f] = a->def->death[f];
+    a->sprite = a->def->death[0];
+}
+
+// 1992 A_DeathScream (idsrc id_WL_ACT2.C) with its US_RndT draws, in
+// the 1992 call order: (1) the easter-egg draw on the egg maps (mapon
+// 9 base / 18-19 SoD) — 75 for the five regular classes, falling
+// through otherwise; (2) the guard's 8-scream table draw (guards only).
+// Returns the soundname (the caller emits it).
+int Simulation::death_scream_sound(const Actor& a) {
+    const EnemyType t = a.def->enemy;
+    const bool egg_map = mapon_ == 9 || (spear_ && (mapon_ == 18 ||
+                                                    mapon_ == 19));
+    if (egg_map) {
+        if (rnd8() == 0 && easter_scream_class(t))
+            return kDeathScream6;  // 75
+    }
+    if (t == EnemyType::kGuard)
+        return enemy_death_sound(t, rnd8() % 8);
+    return enemy_death_sound(t, 0);
+}
+
+// 1992 HealSelf (idsrc WL_AGENT.C): +points, cap 100, clear the
+// GOTGATLING face (gotgatgun = 0) and redraw.
+void Simulation::heal_self(int points) {
+    player_.health += points;
+    if (player_.health > 100)
+        player_.health = 100;
+    player_.faceGatling = false;
+}
+
+// 1992 GiveAmmo (idsrc WL_AGENT.C): restore the chosen weapon when the
+// knife was out (and we are not mid-attack), +n, cap 99.
+void Simulation::give_ammo(int n) {
+    if (player_.ammo == 0) {
+        if (attackframe_ == 0)
+            player_.weapon = player_.chosenweapon;
+    }
+    player_.ammo += n;
+    if (player_.ammo > kAmmoMax)
+        player_.ammo = kAmmoMax;
+}
+
+// 1992 GiveWeapon (idsrc WL_AGENT.C): +6 ammo, then take the weapon
+// when it beats bestweapon.
+void Simulation::give_weapon(int weapon) {
+    give_ammo(6);
+    if (player_.bestweapon < weapon)
+        player_.bestweapon = player_.weapon = player_.chosenweapon = weapon;
+}
+
+// 1992 GiveKey (idsrc WL_AGENT.C): keys |= 1 << key (key1 = gold bit 1,
+// key2 = silver bit 2).
+void Simulation::give_key(int key) {
+    player_.keys |= (1 << key);
+}
+
+// 1992 GivePoints (idsrc WL_AGENT.C): +points; every EXTRAPOINTS
+// threshold crossed grants an extra man.
+void Simulation::give_points(int points) {
+    run_.score += points;
+    while (run_.score >= run_.nextextra) {
+        run_.nextextra += kExtraPoints;
+        give_extra_man();
+    }
+}
+
+// 1992 GiveExtraMan (idsrc WL_AGENT.C): +1 life (cap 9); the
+// BONUS1UP sound plays even when the cap is already reached.
+void Simulation::give_extra_man() {
+    if (run_.lives < kLivesMax)
+        run_.lives += 1;
+    emit(Event::SfxSound, kBonus1Up, x(), y());
 }
 
 // ------------------------------------------------------------- activate
@@ -432,16 +992,16 @@ void Simulation::do_activate() {
     if (m0 == 21 && dx != 0) {
         // elevator shaft wall (textures 40/41): exit the level
         completed_ = true;
-        // WS5: level exit sound.
-        emit(Event::SfxLevelExit, 4, static_cast<double>(cx) + 0.5,
+        // 1992: LEVELDONESND on the elevator.
+        emit(Event::SfxSound, kLevelDone, static_cast<double>(cx) + 0.5,
              static_cast<double>(cy) + 0.5);
         return;
     }
     if (90 <= m0 && m0 <= 101) {
         // door
-        if ((m0 == 92 || m0 == 93) && !gold_)
+        if ((m0 == 92 || m0 == 93) && !gold_key())
             return;
-        if ((m0 == 94 || m0 == 95) && !silver_)
+        if ((m0 == 94 || m0 == 95) && !silver_key())
             return;
         const bool has_timer = std::any_of(door_timers_.begin(), door_timers_.end(),
                                            [&](const DoorTimer& t) {
@@ -462,9 +1022,9 @@ void Simulation::do_activate() {
         }
         door_timers_.push_back({static_cast<std::uint16_t>(cx),
                                 static_cast<std::uint16_t>(cy), 0, was_blocking});
-        // WS5: door sound (open or close) at the door's cell.
-        emit(Event::SfxDoor, 1, static_cast<double>(cx) + 0.5,
-             static_cast<double>(cy) + 0.5);
+        // 1992 OperateDoor: open/close sounds.
+        emit(Event::SfxSound, was_blocking ? kOpenDoor : kCloseDoor,
+             static_cast<double>(cx) + 0.5, static_cast<double>(cy) + 0.5);
     } else if (m1 == 98) {
         // pushwall: must be able to move into the cell behind it
         const bool has_timer = std::any_of(wall_timers_.begin(), wall_timers_.end(),
@@ -482,65 +1042,17 @@ void Simulation::do_activate() {
                                     static_cast<std::int16_t>(dx),
                                     static_cast<std::int16_t>(dy), 2});
             score_.secrets += 1;
+            // 1992 PushWall (id_WL_ACT1.C): PUSHWALLSND when the push
+            // starts (once per wall, not per step).
+            emit(Event::SfxSound, kPushWall, static_cast<double>(cx) + 0.5,
+                 static_cast<double>(cy) + 0.5);
+        } else if (!has_timer) {
+            // 1992 Cmd_Use else branch: nothing to do.
+            emit(Event::SfxSound, kDoNothing, x(), y());
         }
-    }
-}
-
-// ------------------------------------------------------------- shoot
-
-void Simulation::do_shoot() {
-    if (weapon_ticks_ > 0)
-        return;  // reference: only when the weapon animation is idle
-    weapon_ticks_ = kWeaponCooldown;
-    const double px = x(), py = y();
-    const double pdx = dx(), pdy = dy();
-    // WS5: weapon fire sound at the player's position.
-    emit(Event::SfxWeapon, 0, px, py);
-    const double d = ray_distance(px, py, pdx, pdy);
-
-    // reference: stable-sort things by rx descending, iterate in reverse
-    struct Rx {
-        Actor* a;
-        double rx;
-    };
-    std::vector<Rx> sorted;
-    sorted.reserve(level_.actors.size());
-    for (auto& a : level_.actors) {
-        if (a.removed)
-            continue;
-        const double rx0 = a.wx() - px;
-        const double ry0 = a.wy() - py;
-        sorted.push_back({&a, rx0 * pdx + ry0 * pdy});
-    }
-    std::stable_sort(sorted.begin(), sorted.end(),
-                     [](const Rx& p, const Rx& q) { return p.rx > q.rx; });
-    for (std::size_t i = sorted.size(); i > 0; --i) {
-        const Rx& e = sorted[i - 1];
-        if (e.rx < 0)
-            continue;
-        if (e.rx >= d)
-            break;
-        Actor* a = e.a;
-        const double ry0 = a->wy() - py;
-        const double rx0 = a->wx() - px;
-        const double ry = -rx0 * pdy + ry0 * pdx;
-        if (std::abs(ry) <= kShotSpread && a->alive &&
-            a->def && a->def->killable) {
-            a->alive = false;
-            score_.kills += 1;
-            // WS5: enemy death sound at the enemy's position.
-            emit(Event::SfxEnemyDie, 3, a->wx(), a->wy());
-            // start the dying animation (reference die())
-            a->animating = true;
-            a->anim_loop = false;
-            a->anim_frame = 0;
-            a->anim_timer = 0;
-            a->anim_frames = a->def->death_frames;
-            for (int f = 0; f < a->def->death_frames; ++f)
-                a->anim_sprites[f] = a->def->death[f];
-            a->sprite = a->def->death[0];
-            return;
-        }
+    } else {
+        // 1992 Cmd_Use else branch: nothing to use.
+        emit(Event::SfxSound, kDoNothing, x(), y());
     }
 }
 
@@ -577,6 +1089,12 @@ double Simulation::ray_distance(double x, double y, double dx, double dy) const 
 }
 
 // ------------------------------------------------------------- tick
+//
+// 1992 tick order (pinned): actors (DoActor: animations + the death
+// scream exit actions) -> door timers -> pushwall timers -> the 1992
+// player state (T_Player: UpdateFace, CheckWeaponChange, Cmd_Use,
+// Cmd_Fire, ControlMovement; T_Attack: UpdateFace, ControlMovement,
+// attack dispatch).
 
 void Simulation::tick(const SimInput& in) {
     events_.clear();  // events() reports the most recent tick only
@@ -587,17 +1105,21 @@ void Simulation::tick(const SimInput& in) {
     update_actors();
     update_door_timers();
     update_wall_timers();
+    update_face();  // T_Player and T_Attack both start with UpdateFace
 
-    // 1992 ControlMovement: strafe/rotate, then forward/backward.
-    control_movement(in);
-
-    if (in.activate)
-        do_activate();
-    if (in.shoot)
-        do_shoot();
-
-    if (weapon_ticks_ > 0)
-        weapon_ticks_ -= 1;
+    if (in_attack_) {
+        // T_Attack: movement, then the attack state machine.
+        control_movement(in);
+        update_attack(in.shoot_held);
+    } else {
+        // T_Player: Cmd_Use, Cmd_Fire (one-shot edge), ControlMovement.
+        check_weapon_change(in.selectweapon);
+        if (in.activate)
+            do_activate();
+        if (in.shoot)
+            start_attack();
+        control_movement(in);
+    }
 }
 
 // ------------------------------------------------------------- output
@@ -619,18 +1141,20 @@ int Simulation::thing_count() const {
 }
 
 std::string Simulation::tick_line() const {
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof buf,
                   "t=%07llu x=%.9f y=%.9f fx=%.9f fy=%.9f%s%s ang=%03d "
                   "kills=%02d/%02d "
                   "trs=%02d/%02d sec=%02d/%02d ent=%03d drs=%02d pus=%02d "
-                  "wpn=%02d %s\n",
+                  "hp=%3d am=%2d wpn=%d.%d score=%d lives=%d%s\n",
                   static_cast<unsigned long long>(tick_count_), x(), y(), dx(),
-                  dy(), gold_ ? " g" : "  ", silver_ ? "s" : " ", angle_,
-                  score_.kills, level_.total_kills, score_.treasures,
-                  level_.total_treasures, score_.secrets, level_.total_secrets,
-                  alive_enemies(), active_doors(), active_pushwalls(),
-                  weapon_ticks_, completed_ ? "EXIT" : "PLAY");
+                  dy(), gold_key() ? " g" : "  ", silver_key() ? "s" : " ",
+                  angle_, score_.kills, level_.total_kills,
+                  score_.treasures, level_.total_treasures,
+                  score_.secrets, level_.total_secrets, alive_enemies(),
+                  active_doors(), active_pushwalls(), player_.health,
+                  player_.ammo, player_.weapon, player_.weaponframe,
+                  run_.score, run_.lives, completed_ ? " EXIT" : "");
     return buf;
 }
 
