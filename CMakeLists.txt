@@ -127,6 +127,11 @@ if(W3D_BUILD_TESTS)
 
   add_executable(w3d_scene_tests tests/test_scene.cpp)
   target_link_libraries(w3d_scene_tests PRIVATE w3d_appui)
+  # WS7b: the HUD compositor tests (w3d_render) load the game's VGAGRAPH.
+  # No W3D_GAME_DIR_DEFAULT compile definition here: the quoted,
+  # space-bearing value breaks ninja's per-file MSVC dependency scan
+  # (cmd /c reparses the line and splits the cl.exe path). The test
+  # resolves the dir via W3D_GAME_DIR env or its built-in fallback.
   if(MSVC)
     target_compile_options(w3d_scene_tests PRIVATE /W4 /permissive- /utf-8)
   endif()
@@ -193,6 +198,7 @@ if(W3D_BUILD_RENDER)
 
   add_library(w3d_render STATIC
       src/render/frame.cpp
+      src/render/hud.cpp
       src/render/renderer.cpp
       src/render/window.cpp
       src/util/bmp.cpp)
@@ -202,6 +208,12 @@ if(W3D_BUILD_RENDER)
       SYSTEM PUBLIC "${W3D_DEPS_DIR}/vulkan")
   target_link_libraries(w3d_render PUBLIC w3d_game
       "${W3D_SDL3_LIB}" "${W3D_VULKAN_LOADER_LIB}")
+  # WS7b: the scene tests exercise the HUD compositor (w3d_render); when
+  # the renderer is disabled the HUD tests compile out (W3D_SCENE_HUD).
+  if(W3D_BUILD_TESTS)
+    target_link_libraries(w3d_scene_tests PRIVATE w3d_render)
+    target_compile_definitions(w3d_scene_tests PRIVATE W3D_SCENE_HUD)
+  endif()
   target_compile_definitions(w3d_render PUBLIC
       VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
   if(MSVC)

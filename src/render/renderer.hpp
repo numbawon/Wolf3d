@@ -15,7 +15,9 @@
 
 #include "app/menu.hpp"
 #include "frame.hpp"
+#include "hud.hpp"
 #include "window.hpp"
+#include "w3d/vga.hpp"
 
 namespace w3d::render {
 
@@ -50,6 +52,13 @@ public:
     void load_atlases(
         const std::vector<const std::array<std::uint8_t, 4096>*>& walls,
         const std::vector<const std::array<std::uint8_t, 4096>*>& sprites);
+
+    // WS7b: load the status-bar tiles from the decoded VGAGRAPH (base-game
+    // pic indices; the SOD table carries the same slots) and create the
+    // host-visible staging buffer the compositor writes into. The vg must
+    // outlive the Renderer (the tiles are non-owning pointers). Without
+    // this, render_frame renders without the bar (graceful degradation).
+    void load_hud(const w3d::VgaGraph& vg);
 
     // One rendered frame: records the wall + sprite dispatches (and an
     // optional copy to host staging) into the command buffer.
@@ -146,6 +155,16 @@ private:
     // Command pool/buffer (single in-flight frame)
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+    // WS7b: second command buffer holding ONLY the status-bar
+    // buffer->image copy, submitted IN FRONT of cmd_ in the same
+    // vkQueueSubmit. This N1X driver loses the device when a
+    // vkCmdCopyBufferToImage (TRANSFER_WRITE) follows a compute dispatch
+    // (SHADER_WRITE) inside ONE command buffer — blits and image->buffer
+    // copies in the same buffer are fine (bisected 2026-12-11, round 2).
+    // Same-queue submit order makes the copy complete before cmd_'s bar
+    // blit; hud_has_work_ says whether it was recorded this frame.
+    VkCommandBuffer hud_cmd_ = VK_NULL_HANDLE;
+    bool hud_has_work_ = false;
 
     // Synchronization
     VkSemaphore present_sem_ = VK_NULL_HANDLE;
@@ -212,6 +231,27 @@ private:
     VkBuffer frame_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory frame_mem_ = VK_NULL_HANDLE;
     void* frame_map_ = nullptr;
+
+    // WS7b: status bar (render/hud.hpp). Non-owning tiles from the
+    // app's VgaGraph + a host-visible staging buffer (permanently mapped)
+    // sized for the worst case (320*4 x 40*4 RGBA); the compositor writes
+    // into it each frame. The bar then lands in a dedicated (320*S x 40*S)
+    // image (bar_img_, rebuilt by create_internal) via a buffer->image
+    // copy recorded in hud_cmd_ (a separate command buffer submitted in
+    // front of cmd_ — see the hud_cmd_ note for the N1X driver bug this
+    // isolation works around), and is BLITTED over the window's bottom
+    // fifth by cmd_. It is never copied into the internal image, and the
+    // copy never shares a command buffer with the compute passes.
+    HudTiles hud_tiles_{};
+    bool hud_loaded_ = false;
+    VkBuffer hud_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory hud_mem_ = VK_NULL_HANDLE;
+    void* hud_map_ = nullptr;
+    // Compose scratch (reused each frame; sized in load_hud).
+    std::vector<std::uint8_t> hud_compose_{};
+    // Dedicated bar image (320*S x 40*S): copy target + blit source.
+    VkImage bar_img_ = VK_NULL_HANDLE;
+    VkDeviceMemory bar_img_mem_ = VK_NULL_HANDLE;
 
     // Full-res menu pass (WS2): window-sized storage image + staging,
     // per-frame MenuDraw SSBO (host visible, mapped), static font SSBO,

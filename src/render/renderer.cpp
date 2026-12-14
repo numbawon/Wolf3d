@@ -155,6 +155,8 @@ constexpr uint64_t kScratchOff = 73728;       // WS3 wall scratch: one u32 per
                                               // 1280 x 800), column-major
 constexpr uint64_t kScratchSize = 1280u * 800u * 4u;  // 4096000
 constexpr uint64_t kFrameBufSize = kScratchOff + kScratchSize;  // 4169728
+// WS7b: status-bar staging (320*4 x 40*4 RGBA, S=4 worst case) = 819200.
+constexpr uint64_t kHudBufBytes = 320u * 4u * 40u * 4u * 4u;
 static_assert(kColumnsOff % 256 == 0);
 static_assert(kSpritesOff % 256 == 0);
 static_assert(kPaletteOff % 256 == 0);
@@ -425,6 +427,11 @@ Renderer::Renderer(Window& window, VkInstance instance)
     abi.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(device_, &abi, &cmd_) != VK_SUCCESS)
         vk_fail("vkAllocateCommandBuffers", VK_ERROR_OUT_OF_HOST_MEMORY);
+    // WS7b: the status-bar copy command buffer (see the hud_cmd_ note in
+    // renderer.hpp for why it must not share cmd_ with the compute
+    // passes).
+    if (vkAllocateCommandBuffers(device_, &abi, &hud_cmd_) != VK_SUCCESS)
+        vk_fail("vkAllocateCommandBuffers(hud)", VK_ERROR_OUT_OF_HOST_MEMORY);
 
     // ---- Swapchain
     {
@@ -665,6 +672,16 @@ Renderer::~Renderer() {
         vkFreeMemory(device_, frame_mem_, nullptr);
     if (frame_buf_)
         vkDestroyBuffer(device_, frame_buf_, nullptr);
+    if (hud_map_)
+        vkUnmapMemory(device_, hud_mem_);
+    if (hud_mem_)
+        vkFreeMemory(device_, hud_mem_, nullptr);
+    if (hud_buf_)
+        vkDestroyBuffer(device_, hud_buf_, nullptr);
+    if (bar_img_)
+        vkDestroyImage(device_, bar_img_, nullptr);
+    if (bar_img_mem_)
+        vkFreeMemory(device_, bar_img_mem_, nullptr);
     if (sprite_atlas_mem_)
         vkFreeMemory(device_, sprite_atlas_mem_, nullptr);
     if (sprite_atlas_)
@@ -694,7 +711,10 @@ Renderer::~Renderer() {
     vkDestroySemaphore(device_, present_sem_, nullptr);
     vkDestroySemaphore(device_, acquire_sem_, nullptr);
     vkDestroyFence(device_, fence_, nullptr);
-    vkFreeCommandBuffers(device_, pool_, 1, &cmd_);
+    {
+        VkCommandBuffer cbs[2] = {cmd_, hud_cmd_};
+        vkFreeCommandBuffers(device_, pool_, 2, cbs);
+    }
     vkDestroyCommandPool(device_, pool_, nullptr);
     vkDestroyDevice(device_, nullptr);
     // Instance and surface are owned by the caller.
@@ -858,6 +878,32 @@ void Renderer::load_atlases(
         wds[i].pBufferInfo = &binfo[i];
     }
     vkUpdateDescriptorSets(device_, 2, wds, 0, nullptr);
+}
+
+// WS7b: the status-bar tiles + the host-visible staging buffer the
+// compositor writes each frame (320*4 x 40*4 RGBA worst case, permanently
+// mapped). The VgaGraph must outlive the Renderer (non-owning tiles).
+void Renderer::load_hud(const w3d::VgaGraph& vg) {
+    hud_loaded_ = make_hud_tiles(vg, hud_tiles_);
+    if (!hud_loaded_) {
+        std::fprintf(stderr, "w3d: HUD: VGAGRAPH lacks the base-game bar "
+                             "pics; the status bar is disabled\n");
+        return;
+    }
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = kHudBufBytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (vkCreateBuffer(device_, &bi, nullptr, &hud_buf_) != VK_SUCCESS)
+        vk_fail("vkCreateBuffer(hud)", VK_ERROR_INITIALIZATION_FAILED);
+    VkMemoryRequirements mr{};
+    vkGetBufferMemoryRequirements(device_, hud_buf_, &mr);
+    alloc_mem(mr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, hud_mem_);
+    vkBindBufferMemory(device_, hud_buf_, hud_mem_, 0);
+    if (vkMapMemory(device_, hud_mem_, 0, VK_WHOLE_SIZE, 0, &hud_map_) !=
+        VK_SUCCESS)
+        vk_fail("vkMapMemory(hud)", VK_ERROR_MEMORY_MAP_FAILED);
+    hud_compose_.resize(kHudBufBytes);
 }
 
 void Renderer::render_frame(const Frame& f,
@@ -1042,6 +1088,82 @@ void Renderer::render_frame(const Frame& f,
                             1, &dset_, 0, nullptr);
     vkCmdDispatch(cmd_, (W + 7) / 8, (H + 7) / 8, 1);
 
+    // ---- WS7b: the status bar ----
+    // CPU-composed (render/hud.cpp) into the host-visible staging buffer,
+    // then copied into the DEDICATED bar image (bar_img_) by hud_cmd_ —
+    // a separate command buffer submitted in front of this one (see the
+    // hud_cmd_ note in renderer.hpp: on this N1X driver a
+    // vkCmdCopyBufferToImage after a compute dispatch in the SAME command
+    // buffer loses the device, so the copy may never share cmd_ with the
+    // compute passes above). The bar image is blitted over the window's
+    // bottom fifth below. With the HUD disabled (--no-hud: the S=1
+    // pixel-diff baseline vs the JS reference) or no tiles loaded,
+    // nothing extra is recorded.
+    const bool hud_bar = f.hud.enabled && hud_loaded_;
+    if (hud_bar) {
+        HudState hs;
+        hs.health = f.hud.health;
+        hs.ammo = f.hud.ammo;
+        hs.weapon = f.hud.weapon;
+        hs.lives = f.hud.lives;
+        hs.score = f.hud.score;
+        hs.mapon = f.hud.mapon;
+        hs.keys = f.hud.keys;
+        hs.faceframe = f.hud.faceframe;
+        hs.faceGatling = f.hud.faceGatling;
+        compose_status_bar(hud_tiles_, hs, static_cast<int>(S),
+                           hud_compose_);
+        if (f.hud.message[0] != 0 && hud_tiles_.message_font)
+            compose_message(*hud_tiles_.message_font, f.hud.message.data(),
+                            static_cast<int>(S), hud_compose_);
+        const size_t hud_bytes = static_cast<size_t>(W) * (40u * S) * 4;
+        std::memcpy(hud_map_, hud_compose_.data(), hud_bytes);
+        VkMappedMemoryRange hr{};
+        hr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        hr.memory = hud_mem_;
+        hr.offset = 0;
+        hr.size = VK_WHOLE_SIZE;
+        vkFlushMappedMemoryRanges(device_, 1, &hr);
+
+        // The composed RGBA (rows of W*4 bytes) lands in bar_img_
+        // (320*S x 40*S), recorded in hud_cmd_ — its own command buffer
+        // (see above). present() submits hud_cmd_ in front of cmd_, so
+        // the queue order is the copy->blit dependency.
+        VkCommandBufferBeginInfo hbci{};
+        hbci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        if (vkBeginCommandBuffer(hud_cmd_, &hbci) != VK_SUCCESS)
+            vk_fail("vkBeginCommandBuffer(hud)",
+                    VK_ERROR_INITIALIZATION_FAILED);
+        bar = {};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.srcAccessMask = 0;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.image = bar_img_;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        vkCmdPipelineBarrier(hud_cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &bar);
+        VkBufferImageCopy bic{};
+        bic.bufferOffset = 0;
+        bic.bufferRowLength = static_cast<VkDeviceSize>(W) * 4;
+        bic.bufferImageHeight = 40u * S;
+        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bic.imageOffset = {0, 0, 0};
+        bic.imageExtent = {static_cast<uint32_t>(W), 40u * S, 1};
+        vkCmdCopyBufferToImage(hud_cmd_, hud_buf_, bar_img_,
+                               VK_IMAGE_LAYOUT_GENERAL, 1, &bic);
+        if (vkEndCommandBuffer(hud_cmd_) != VK_SUCCESS)
+            vk_fail("vkEndCommandBuffer(hud)",
+                    VK_ERROR_INITIALIZATION_FAILED);
+        hud_has_work_ = true;
+    }
+
+    // The sprite pass (compute) wrote img_; the window blit (transfer)
+    // reads it. (Identical barrier whether or not the bar is drawn.)
     bar = {};
     bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1122,6 +1244,55 @@ void Renderer::render_frame(const Frame& f,
     vkCmdBlitImage(cmd_, img_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    swap_images_[acquired_], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1, &blit, filter);
+
+    // WS7b: blit the status bar over the bottom fifth of the content rect
+    // (the bar tiles are fully opaque, so overdraw order is exact). The
+    // bar image's copy (TRANSFER_WRITE) must complete before this blit
+    // (TRANSFER_READ) — same image, explicit barrier; and the two swap
+    // writes are ordered against each other the same way.
+    if (hud_bar) {
+        VkImageMemoryBarrier wbar{};
+        wbar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        wbar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        wbar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        wbar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        wbar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        wbar.image = swap_images_[acquired_];
+        wbar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        wbar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        wbar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &wbar);
+        bar = {};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bar.image = bar_img_;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &bar);
+        const uint32_t bar_h = fh / 5;  // 40S internal rows -> fh*40/200
+        VkImageBlit bblit{};
+        bblit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bblit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bblit.srcOffsets[0] = {0, 0, 0};
+        bblit.srcOffsets[1] = {static_cast<int32_t>(W),
+                               static_cast<int32_t>(40u * S), 1};
+        bblit.dstOffsets[0] = {static_cast<int32_t>(ox),
+                               static_cast<int32_t>(oy + fh - bar_h), 0};
+        bblit.dstOffsets[1] = {static_cast<int32_t>(ox + fw),
+                               static_cast<int32_t>(oy + fh), 1};
+        vkCmdBlitImage(cmd_, bar_img_, VK_IMAGE_LAYOUT_GENERAL,
+                       swap_images_[acquired_],
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bblit,
+                       filter);
+    }
 
     if (window_shot) {
         // --window-shot evidence: grab the presented window (bars and all).
@@ -1212,6 +1383,7 @@ bool Renderer::begin_frame() {
     if (r != VK_SUCCESS)
         return false;
     has_work_ = false;
+    hud_has_work_ = false;
     return true;
 }
 
@@ -1224,10 +1396,22 @@ void Renderer::present() {
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &acquire_sem_;
     si.pWaitDstStageMask = &wait_stage;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd_;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &present_sem_;
+    // WS7b: hud_cmd_ (the status-bar buffer->image copy) runs IN FRONT of
+    // cmd_ in the same submit — command buffers in one VkSubmitInfo
+    // execute in array order on the queue, so the copy completes before
+    // cmd_'s bar blit reads bar_img_ (the same-queue order the render_frame
+    // notes rely on). Menu frames and --no-hud frames record no hud work.
+    VkCommandBuffer cbs[2] = {cmd_};
+    uint32_t ncb = 1;
+    if (hud_has_work_) {
+        cbs[0] = hud_cmd_;
+        cbs[1] = cmd_;
+        ncb = 2;
+    }
+    si.commandBufferCount = ncb;
+    si.pCommandBuffers = cbs;
     if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS)
         vk_fail("vkQueueSubmit", VK_ERROR_DEVICE_LOST);
     VkPresentInfoKHR pi{};
@@ -1351,7 +1535,8 @@ void Renderer::create_internal(uint32_t w, uint32_t h) {
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT;  // WS7b: HUD bar copy
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(device_, &ii, nullptr, &img_) != VK_SUCCESS)
         vk_fail("vkCreateImage(internal)", VK_ERROR_INITIALIZATION_FAILED);
@@ -1379,6 +1564,34 @@ void Renderer::create_internal(uint32_t w, uint32_t h) {
     vkGetBufferMemoryRequirements(device_, staging_, &mr);
     alloc_mem(mr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, staging_mem_);
     vkBindBufferMemory(device_, staging_, staging_mem_, 0);
+
+    // WS7b: the dedicated status-bar image (w x h/5): buffer->image copy
+    // target and the blit source over the window's bottom fifth (see the
+    // bar_img_ note in renderer.hpp — img_ must never take a
+    // TRANSFER_WRITE in a command buffer that also computes).
+    if (bar_img_mem_ != VK_NULL_HANDLE)
+        vkFreeMemory(device_, bar_img_mem_, nullptr);
+    if (bar_img_ != VK_NULL_HANDLE)
+        vkDestroyImage(device_, bar_img_, nullptr);
+    bar_img_ = VK_NULL_HANDLE;
+    bar_img_mem_ = VK_NULL_HANDLE;
+    VkImageCreateInfo bi_ii{};
+    bi_ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    bi_ii.imageType = VK_IMAGE_TYPE_2D;
+    bi_ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    bi_ii.extent = {w, h / 5, 1};
+    bi_ii.mipLevels = 1;
+    bi_ii.arrayLayers = 1;
+    bi_ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    bi_ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    bi_ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bi_ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device_, &bi_ii, nullptr, &bar_img_) != VK_SUCCESS)
+        vk_fail("vkCreateImage(bar)", VK_ERROR_INITIALIZATION_FAILED);
+    vkGetImageMemoryRequirements(device_, bar_img_, &mr);
+    alloc_mem(mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, bar_img_mem_);
+    vkBindImageMemory(device_, bar_img_, bar_img_mem_, 0);
 }
 
 // Refreshes the descriptor set's internal-image binding to the current

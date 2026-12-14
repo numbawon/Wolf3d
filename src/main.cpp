@@ -58,6 +58,7 @@
 #include "util/bmp.hpp"
 #include "w3d/error.hpp"
 #include "w3d/maps.hpp"
+#include "w3d/vga.hpp"
 #include "w3d/vswap.hpp"
 #include "app/audio_device.hpp"
 #include "audio/mixer.hpp"
@@ -226,6 +227,27 @@ inline void play_sim_events(w3d::app::AudioDevice& dev,
     }
 }
 
+// ---- WS7b: the status-bar message line (plan-approved) ----
+// The 1992 base game has no in-game text; the Spear-era message line is a
+// documented plan deviation (pickups, locked doors, out-of-ammo). The text
+// holds for kHudMsgFrames frames (~2 s at the engine rate).
+struct HudMsg {
+    char text[48] = "";
+    int frames_left = 0;
+};
+constexpr int kHudMsgFrames = 140;
+
+inline void update_hud_msg(HudMsg& m, const w3d::game::Simulation& sim) {
+    using Event = w3d::game::Simulation::Event;
+    for (const Event& e : sim.events())
+        if (e.type == Event::Message && !e.text.empty()) {
+            std::snprintf(m.text, sizeof(m.text), "%s", e.text.c_str());
+            m.frames_left = kHudMsgFrames;
+        }
+    if (m.frames_left > 0 && --m.frames_left == 0)
+        m.text[0] = '\0';
+}
+
 struct Args {
     std::filesystem::path data_dir =
         std::filesystem::path("C:/Program Files (x86)/Steam/steamapps/common/") /
@@ -248,6 +270,8 @@ struct Args {
     std::string win_size;    // WS3: initial window "WxH" (default 640x400)
     std::string blit_filter; // WS3: linear | nearest | integer (window blit)
     std::string window_shot; // WS3: save the presented window (bars incl.)
+    bool no_hud = false;     // WS7b: skip the status bar (S=1 reference
+                             // baseline runs; the JS reference has no bar)
 };
 
 Args parse_args(int argc, char** argv) {
@@ -286,6 +310,8 @@ Args parse_args(int argc, char** argv) {
             a.blit_filter = argv[++i];
         } else if (std::strcmp(argv[i], "--window-shot") == 0 && i + 1 < argc) {
             a.window_shot = argv[++i];
+        } else if (std::strcmp(argv[i], "--no-hud") == 0) {
+            a.no_hud = true;
         } else {
             std::fprintf(stderr,
                          "usage: w3d_app [--level N] [--sod] "
@@ -294,7 +320,8 @@ Args parse_args(int argc, char** argv) {
                          "[--scene NAME] [--menu-shot PATH] "
                          "[--res-scale N] [--win WxH] "
                          "[--blit-filter linear|nearest|integer] "
-                         "[--window-shot PATH] [--dump-atlas PREFIX]\n");
+                         "[--window-shot PATH] [--dump-atlas PREFIX] "
+                         "[--no-hud]\n");
             std::abort();
         }
     }
@@ -510,6 +537,22 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto& vswap = vswap_res.value();
+    // WS7b: the VGAGRAPH holds the status-bar art + fonts (identical pic
+    // table in base and SOD). Optional: a missing file degrades to no bar
+    // with a warning, never a hard failure.
+    std::optional<w3d::VgaGraph> vga;
+    {
+        const auto vga_res = w3d::VgaGraph::load(
+            base_dir / "VGAHEAD.WL6", base_dir / "VGAGRAPH.WL6",
+            base_dir / "VGADICT.WL6");
+        if (vga_res) {
+            vga.emplace(std::move(*vga_res));
+        } else {
+            std::fprintf(stderr,
+                         "w3d: VGAGRAPH load failed: %s (status bar off)\n",
+                         vga_res.error().message.c_str());
+        }
+    }
 
     // Deterministic run?
     Script script;
@@ -642,6 +685,10 @@ int main(int argc, char** argv) {
                 sprites.push_back(&s.idx);
             renderer.load_atlases(walls, sprites);
         }
+        // WS7b: the CPU-composited status bar (skipped with --no-hud so the
+        // S=1 pixel-diff reference baseline stays valid).
+        if (vga && !args.no_hud)
+            renderer.load_hud(*vga);
 
         Flash flash{};
         std::array<Frame::ActorSnap, w3d::render::kMaxSprites> prev_snap{};
@@ -653,6 +700,7 @@ int main(int argc, char** argv) {
         w3d::render::effective_palette(flash, palette);
 
         Frame frame{};
+        HudMsg hud_msg;  // WS7b: the message line (persists across frames)
         LiveInput live;
         uint32_t frame_idx = 0;
         std::uint64_t fps_last = SDL_GetTicks();
@@ -727,6 +775,9 @@ int main(int argc, char** argv) {
             // WS5: consume sim events and map them to mixer voices.
             if (audio_dev)
                 play_sim_events(*audio_dev, bank, vswap, sim, args.sod);
+            // WS7b: the message line rides on the Message events.
+            if (!args.no_hud)
+                update_hud_msg(hud_msg, sim);
             // The frame must be built at the renderer's live scale: the
             // config's res_scale (and its Options live-apply) drive the
             // renderer, and args.res_scale is only the CLI seed for the
@@ -736,6 +787,14 @@ int main(int argc, char** argv) {
             w3d::render::build_frame(frame, sim, prev_snap, prev_snap_count,
                                      sim.weapon(), sim.weaponframe(),
                                      weapon_shift, renderer.res_scale());
+            // WS7b: bar enable + message line (app-level state; build_frame
+            // leaves these for the app to set).
+            frame.hud.enabled = vga.has_value() && !args.no_hud;
+            if (hud_msg.frames_left > 0)
+                std::snprintf(frame.hud.message.data(),
+                              frame.hud.message.size(), "%s", hud_msg.text);
+            else
+                frame.hud.message[0] = '\0';
             prev_snap = frame.actor_snap;
             prev_snap_count = frame.actor_snap_count;
             w3d::render::update_flash(flash, frame.flash_event);
@@ -822,6 +881,7 @@ int main(int argc, char** argv) {
             // within one run. A NewGame selection resets it (fresh player).
             w3d::game::SimContext scene_ctx;
             bool scene_new_run = true;
+            HudMsg scene_hud_msg;  // WS7b: message line (persists across frames)
             bool in_newgame = false;
             auto ensure_sim = [&]() {
                 if (scene_sim && scene_sim_level == scene.level())
@@ -846,6 +906,7 @@ int main(int argc, char** argv) {
                 w3d::render::effective_palette(flash, palette);
                 prev_snap = {};
                 prev_snap_count = 0;
+                scene_hud_msg = {};  // WS7b: no stale message across levels
                 // WS5: set the music track for the level (silenced if music_off).
                 const int track =
                     music_for_level(lvl, args.sod,
@@ -1126,6 +1187,9 @@ int main(int argc, char** argv) {
                         if (audio_dev)
                             play_sim_events(*audio_dev, bank, vswap, *scene_sim,
                                             args.sod, pad);
+                        // WS7b: the message line rides on the Message events.
+                        if (!args.no_hud)
+                            update_hud_msg(scene_hud_msg, *scene_sim);
                         // Same live-scale rule as the legacy loop above.
                         w3d::render::build_frame(frame, *scene_sim, prev_snap,
                                                  prev_snap_count,
@@ -1133,6 +1197,14 @@ int main(int argc, char** argv) {
                                                  scene_sim->weaponframe(),
                                                  weapon_shift,
                                                  renderer.res_scale());
+                        // WS7b: bar enable + message line.
+                        frame.hud.enabled = vga.has_value() && !args.no_hud;
+                        if (scene_hud_msg.frames_left > 0)
+                            std::snprintf(frame.hud.message.data(),
+                                          frame.hud.message.size(), "%s",
+                                          scene_hud_msg.text);
+                        else
+                            frame.hud.message[0] = '\0';
                         prev_snap = frame.actor_snap;
                         prev_snap_count = frame.actor_snap_count;
                         w3d::render::update_flash(flash, frame.flash_event);

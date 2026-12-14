@@ -111,7 +111,7 @@ struct PlayerState {
     int chosenweapon = kWpPistol;
     int weaponframe = 0;    // 0 = ready pose, 1..4 = attack frames
     int keys = 0;           // bits: 1 = gold, 2 = silver (1992 keys mask)
-    int faceframe = 0;      // 0 or 1 (1992 US_RndT()>>6)
+    int faceframe = 0;      // 0..2 (1992 US_RndT()>>6, 3 remapped to 1)
     bool faceGatling = false;  // GOTGATLING face shown (chaingun pickup)
 };
 
@@ -184,6 +184,8 @@ public:
     [[nodiscard]] Difficulty difficulty() const { return difficulty_; }
     [[nodiscard]] bool level_completed() const { return completed_; }
     [[nodiscard]] int alive_enemies() const;
+    [[nodiscard]] int mapon() const { return mapon_; }  // WS7b: HUD level
+                                                        // counter (0-based)
     [[nodiscard]] int active_doors() const { return static_cast<int>(door_timers_.size()); }
     [[nodiscard]] int active_pushwalls() const {
         return static_cast<int>(wall_timers_.size());

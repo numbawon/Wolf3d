@@ -579,6 +579,271 @@ static Register r_opa("options_via_pause", test_options_via_pause);
 static Register r_omp("options_mouse", test_options_mouse);
 static Register r_stub("game_stub_and_hooks", test_game_stub_and_hooks);
 
+// --------------------------------------------------------------------- WS7b
+// The status-bar compositor (src/render/hud.cpp): synthetic tiles for the
+// layout / LatchNumber / face / message semantics, plus a real-VGAGRAPH
+// check that make_hud_tiles resolves the 1992 pic table.
+#ifdef W3D_SCENE_HUD
+#include <filesystem>
+#include "render/hud.hpp"
+#include "w3d/vga.hpp"
+
+namespace {
+
+using w3d::render::HudState;
+using w3d::render::HudTile;
+using w3d::render::HudTiles;
+
+std::filesystem::path scene_game_dir() {
+    if (const char* env = std::getenv("W3D_GAME_DIR"))
+        return env;
+#ifdef W3D_GAME_DIR_DEFAULT
+    return W3D_GAME_DIR_DEFAULT;
+#else
+    return "C:/Program Files (x86)/Steam/steamapps/common/Wolfenstein 3D";
+#endif
+}
+
+// A solid-color tile (w x h); the pixel storage lives in the owning struct.
+void make_solid(std::vector<std::uint8_t>& px, int w, int h, uint8_t r,
+                uint8_t g, uint8_t b) {
+    px.assign(static_cast<std::size_t>(w) * h * 4, 0);
+    for (int i = 0; i < w * h; ++i) {
+        px[static_cast<std::size_t>(i) * 4 + 0] = r;
+        px[static_cast<std::size_t>(i) * 4 + 1] = g;
+        px[static_cast<std::size_t>(i) * 4 + 2] = b;
+        px[static_cast<std::size_t>(i) * 4 + 3] = 255;
+    }
+}
+
+// The synthetic bar: the background is 0x11/0x22/0x33; every element tile
+// is a UNIQUE color so the test can tell exactly which 1992 element landed
+// where. Digits: color 0x44+d; blank 0x00; faces 0x70+f; keys/weapon
+// distinct (see the checks below).
+struct HudTestTiles {
+    HudTiles t{};
+    std::vector<std::uint8_t> px_bar;
+    std::vector<std::vector<std::uint8_t>> px_small;  // 28 small 8x8 tiles
+    std::vector<std::vector<std::uint8_t>> px_face;   // 23 face tiles
+
+    HudTestTiles() {
+        make_solid(px_bar, 320, 40, 0x11, 0x22, 0x33);
+        t.bar = {px_bar.data(), 320, 40};
+        // 28 small tiles: weapon[4], key_no, key_gold, key_silver,
+        // num_blank, num[10].
+        px_small.resize(28);
+        auto bind_small = [&](int i, uint8_t r, uint8_t g, uint8_t b) {
+            make_solid(px_small[i], 8, 8, r, g, b);
+            return HudTile{px_small[i].data(), 8, 8};
+        };
+        t.weapon[0] = bind_small(0, 0x10, 0, 0);
+        t.weapon[1] = bind_small(1, 0x11, 0, 0);
+        t.weapon[2] = bind_small(2, 0x12, 0, 0);
+        t.weapon[3] = bind_small(3, 0x13, 0, 0);
+        t.key_no = bind_small(4, 0x20, 0, 0);
+        t.key_gold = bind_small(5, 0x21, 0, 0);
+        t.key_silver = bind_small(6, 0x22, 0, 0);
+        t.num_blank = bind_small(7, 0x00, 0, 0);
+        for (int d = 0; d < 10; ++d)
+            t.num[d] = bind_small(8 + d, static_cast<uint8_t>(0x40 + d), 0, 0);
+        px_face.resize(23);
+        for (int f = 0; f < 23; ++f) {
+            make_solid(px_face[f], 10, 10,
+                       static_cast<uint8_t>(0x70 + f), 0, 0);
+            t.face[f] = {px_face[f].data(), 10, 10};
+        }
+    }
+};
+
+std::uint8_t px(const std::vector<std::uint8_t>& img, int w, int x, int y,
+                int ch) {
+    return img[(static_cast<std::size_t>(y) * w + x) * 4 + ch];
+}
+
+static void test_hud_layout_s1() {
+    g_current = "hud_layout_s1";
+    HudTestTiles tt;
+    HudState st;
+    st.health = 100;
+    st.ammo = 8;
+    st.weapon = 3;
+    st.lives = 3;
+    st.score = 42;
+    st.mapon = 0;
+    st.keys = 1;  // gold only
+    st.faceframe = 1;
+    std::vector<std::uint8_t> bar;
+    w3d::render::compose_status_bar(tt.t, st, 1, bar);
+    CHECK(bar.size() == 320u * 40u * 4u);
+    const int W = 320;
+    // Bar background where no element sits.
+    CHECK(px(bar, W, 5, 30, 0) == 0x11);
+    CHECK(px(bar, W, 165, 35, 2) == 0x33);
+    // Level "1" (mapon 0): blank pad at tile 2 (x 16..24), digit "1"
+    // (0x41) right-justified at tile 3 (x 24..32), rows 16..24.
+    CHECK(px(bar, W, 20, 20, 0) == 0x00);  // blank pad
+    CHECK(px(bar, W, 28, 20, 0) == 0x41);  // digit "1"
+    // Score "42" in width 6 (tiles 6..11, x 48..96): pads x 48..80,
+    // "4" (0x44) x 80..88, "2" (0x42) x 88..96.
+    CHECK(px(bar, W, 60, 20, 0) == 0x00);
+    CHECK(px(bar, W, 84, 20, 0) == 0x44);
+    CHECK(px(bar, W, 92, 20, 0) == 0x42);
+    // Lives "3" (0x43) at tile 14 (x 112..120).
+    CHECK(px(bar, W, 116, 20, 0) == 0x43);
+    // Health "100" (no pad): "1" (0x41) x 168..176, "0" x 176..184,
+    // "0" x 184..192.
+    CHECK(px(bar, W, 172, 20, 0) == 0x41);
+    CHECK(px(bar, W, 180, 20, 0) == 0x40);
+    CHECK(px(bar, W, 188, 20, 0) == 0x40);
+    // Ammo "8" (0x48): pad x 216..224, digit x 224..232.
+    CHECK(px(bar, W, 220, 20, 0) == 0x00);
+    CHECK(px(bar, W, 228, 20, 0) == 0x48);
+    // Weapon 3 (0x13) 8x8 at (256, 8).
+    CHECK(px(bar, W, 260, 12, 0) == 0x13);
+    // Gold key (0x21) at (240, 4); silver slot = no-key (0x20) at (240, 20).
+    CHECK(px(bar, W, 244, 8, 0) == 0x21);
+    CHECK(px(bar, W, 244, 24, 0) == 0x20);
+    // Face: health 100, frame 1 -> face[1] (0x71) 10x10 at (136, 4).
+    CHECK(px(bar, W, 140, 8, 0) == 0x71);
+    // Outside the face box: still bar background.
+    CHECK(px(bar, W, 148, 8, 0) == 0x11);
+
+    // Death: health 0 -> face[21] (0x85).
+    st.health = 0;
+    w3d::render::compose_status_bar(tt.t, st, 1, bar);
+    CHECK(px(bar, W, 140, 8, 0) == 0x70 + 21);
+    // The health counter "0" right-justified in 3: blanks at tiles 21,22,
+    // digit "0" (0x40) only at tile 23 (x 184..192).
+    CHECK(px(bar, W, 172, 20, 0) == 0x00);
+    CHECK(px(bar, W, 188, 20, 0) == 0x40);
+
+    // Got-gatling (over any live health frame, under death).
+    st.health = 50;
+    st.faceGatling = true;
+    w3d::render::compose_status_bar(tt.t, st, 1, bar);
+    CHECK(px(bar, W, 140, 8, 0) == 0x70 + 22);
+
+    // Score overflow: 1234567 in width 6 left-clips to "234567" — the
+    // rightmost tile must be "7" (0x47).
+    st.faceGatling = false;
+    st.score = 1234567;
+    w3d::render::compose_status_bar(tt.t, st, 1, bar);
+    CHECK(px(bar, W, 92, 20, 0) == 0x47);
+}
+
+static void test_hud_face_stages() {
+    g_current = "hud_face_stages";
+    // 1992 DrawFace: stage = (100 - health) / 16 (health > 0).
+    const int cases_h[8] = {100, 84, 67, 51, 35, 19, 1, 5};
+    for (int h : cases_h) {
+        HudTestTiles tt;
+        HudState st;
+        st.health = h;
+        st.faceframe = 0;
+        std::vector<std::uint8_t> bar;
+        w3d::render::compose_status_bar(tt.t, st, 1, bar);
+        const int stage = (100 - h) / 16;
+        CHECK(px(bar, 320, 140, 8, 0) ==
+              static_cast<std::uint8_t>(0x70 + stage * 3));
+    }
+}
+
+static void test_hud_scale_s2() {
+    g_current = "hud_scale_s2";
+    HudTestTiles tt;
+    HudState st;
+    st.health = 100;
+    st.ammo = 8;
+    st.weapon = 1;
+    st.lives = 3;
+    st.score = 0;
+    st.mapon = 5;  // level 6
+    std::vector<std::uint8_t> bar;
+    w3d::render::compose_status_bar(tt.t, st, 2, bar);
+    CHECK(bar.size() == 640u * 80u * 4u);
+    // Nearest-upscale: every pixel of an S x S block equals the source.
+    // Level "6" (mapon 5): pad tile 2 = src x 16..23 -> dst 32..47, digit
+    // tile 3 = src x 24..31 -> dst 48..63; rows 16..24 -> dst 32..48.
+    CHECK(px(bar, 640, 11, 61, 0) == 0x11);  // bar bg block (src 5,30)
+    CHECK(px(bar, 640, 57, 39, 0) == 0x46);  // level "6" (dst 48..63)
+    CHECK(px(bar, 640, 40, 41, 0) == 0x00);  // blank pad (dst 32..47)
+    // Weapon 1 at src (256..264, 8..16) -> dst x 512..528, y 16..32;
+    // check the G channel (the tile is 0x11/0/0 and the bar bg R is 0x11 —
+    // the G channel is what separates them).
+    CHECK(px(bar, 640, 513, 17, 1) == 0x00);
+}
+
+static void test_hud_message_s1() {
+    g_current = "hud_message_s1";
+    // A 2-glyph "font": 'H' = 2x10 with only row 0, cols 0..1 set to 1;
+    // 'i' = 1x10 with only row 5 set to 2. (VgaFont height = 10, like the
+    // real small font.)
+    w3d::VgaFont font;
+    font.height = 10;
+    font.glyphs['H'].width = 2;
+    font.glyphs['H'].px.assign(20, 0);
+    font.glyphs['H'].px[0] = 1;
+    font.glyphs['H'].px[1] = 1;
+    font.glyphs['i'].width = 1;
+    font.glyphs['i'].px.assign(10, 0);
+    font.glyphs['i'].px[5] = 2;
+    // Bar: solid 0x55 (distinct from every palette channel below).
+    std::vector<std::uint8_t> bar(320u * 40u * 4u, 0x55);
+    w3d::render::compose_message(font, "Hi", 1, bar);
+    const int W = 320;
+    // 'H' at x 8..9, row 0: palette index 1 (0xAABBGGRR 0xffaa0000:
+    // R=0, G=0, B=0xaa).
+    CHECK(px(bar, W, 8, 0, 0) == 0x00);
+    CHECK(px(bar, W, 9, 0, 2) == 0xaa);
+    // Row 1 of 'H' is transparent: bar shows through.
+    CHECK(px(bar, W, 8, 1, 0) == 0x55);
+    // 'i' at x 10 (advance = 'H' width 2), row 5: palette index 2
+    // (0xff00aa00: R=0, G=0xaa, B=0).
+    CHECK(px(bar, W, 10, 5, 1) == 0xaa);
+    // Start offset: x 0..7 untouched.
+    CHECK(px(bar, W, 0, 0, 0) == 0x55);
+    // Empty text: no-op.
+    std::vector<std::uint8_t> bar2 = bar;
+    w3d::render::compose_message(font, "", 1, bar2);
+    CHECK(bar2 == bar);
+}
+
+static void test_hud_real_vgagraph() {
+    g_current = "hud_real_vgagraph";
+    const auto g = scene_game_dir();
+    auto res = w3d::VgaGraph::load(g / "base" / "VGAHEAD.WL6",
+                                   g / "base" / "VGAGRAPH.WL6",
+                                   g / "base" / "VGADICT.WL6");
+    CHECK(res.has_value());
+    if (!res) {
+        std::printf("  (load error: %s)\n", res.error().message.c_str());
+        return;
+    }
+    HudTiles t;
+    CHECK(w3d::render::make_hud_tiles(*res, t));
+    // The 1992 bar art in the GOG VGAGRAPH (natural sizes — the compositor
+    // places each at its 1992 anchor): 320x40 bar, 8x16 digits/blanks/keys,
+    // 48x24 weapon icons, 24x32 faces.
+    CHECK(t.bar.w == 320 && t.bar.h == 40);
+    CHECK(t.num[0].w == 8 && t.num[0].h == 16);
+    CHECK(t.num_blank.w == 8 && t.num_blank.h == 16);
+    CHECK(t.weapon[0].w == 48 && t.weapon[0].h == 24);
+    CHECK(t.key_gold.w == 8 && t.key_gold.h == 16);
+    CHECK(t.face[0].w == 24 && t.face[0].h == 32);
+    // The small font is decoded (height 10, printable glyphs non-empty).
+    CHECK(t.message_font != nullptr);
+    CHECK(t.message_font->height == 10);
+    CHECK(t.message_font->glyph('A').width > 0);
+}
+
+static Register r_h1("hud_layout_s1", test_hud_layout_s1);
+static Register r_h2("hud_face_stages", test_hud_face_stages);
+static Register r_h3("hud_scale_s2", test_hud_scale_s2);
+static Register r_h4("hud_message_s1", test_hud_message_s1);
+static Register r_h5("hud_real_vgagraph", test_hud_real_vgagraph);
+}  // namespace
+#endif  // W3D_SCENE_HUD
+
 int main() {
     for (const auto& c : cases()) {
         g_current = c.name;

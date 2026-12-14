@@ -706,6 +706,20 @@ void build_frame(Frame& f, const Simulation& sim,
     }
     if (f.flash_event == 0 && kill)
         f.flash_event = 3;
+
+    // WS7b: status bar state from the sim's 1992 gamestate. The app
+    // fills hud.message / hud.enabled afterwards (app-level state).
+    const auto& ps = sim.player();
+    const auto& run = sim.run();
+    f.hud.health = ps.health;
+    f.hud.ammo = ps.ammo;
+    f.hud.weapon = ps.weapon;
+    f.hud.lives = run.lives;
+    f.hud.score = run.score;
+    f.hud.mapon = sim.mapon();
+    f.hud.keys = ps.keys;
+    f.hud.faceframe = ps.faceframe;
+    f.hud.faceGatling = ps.faceGatling;
 }
 
 }  // namespace w3d::render

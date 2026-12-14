@@ -262,6 +262,25 @@ struct Frame {
     };
     std::array<ActorSnap, kMaxSprites> actor_snap{};
     int actor_snap_count = 0;
+
+    // WS7b: the status bar + message line (render/hud.hpp). build_frame
+    // fills the sim-derived fields; the app fills mapon-independent state
+    // (message text, the --no-hud switch) before render_frame.
+    struct HudDraw {
+        int health = 100;
+        int ammo = 0;
+        int weapon = 1;
+        int lives = 3;
+        int score = 0;
+        int mapon = 0;      // 0-based 1992 mapon (drawn as mapon+1)
+        int keys = 0;       // bit 1 = gold, bit 2 = silver
+        int faceframe = 0;  // 0..2 (1992 UpdateFace A/B/C blink)
+        bool faceGatling = false;
+        bool enabled = true;  // false = no bar (--no-hud; the S=1 pixel-
+                              // diff baseline vs the JS reference needs it)
+        std::array<char, 48> message{};  // "" = no message
+    };
+    HudDraw hud{};
 };
 
 // One reference-engine flash effect (game.js Flash + flashPalette).
