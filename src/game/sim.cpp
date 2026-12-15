@@ -41,10 +41,6 @@ std::int32_t fixed_by_frac(std::int32_t a, std::int32_t b) {
     return r;
 }
 
-// 1992 door-close guard (reference door logic, frozen): a closing door
-// refuses to shut on the player within this distance of the cell edge.
-constexpr double kDoorCloseGuard = 0.25;
-
 // 1992 US_RndT table (idsrc id_ID_US_A.ASM rndtable, 256 bytes verbatim).
 // US_RndT post-increments rndindex (mod 256) then reads — the first draw
 // from a zeroed index is table[1].
@@ -201,6 +197,19 @@ Simulation::Simulation(Level level, const SimContext& ctx)
     angle_ = deg % kAngleStep;
     if (angle_ < 0)
         angle_ += kAngleStep;
+    // 1992 doors: spawn the state machine from the level door table; the
+    // area graph seeds at the player's spawn area (1992 InitAreas).
+    for (const auto& ds : level_.doors) {
+        Door d;
+        d.x = ds.x;
+        d.y = ds.y;
+        d.vertical = ds.vertical;
+        d.lock = ds.lock;
+        doors_.push_back(d);
+    }
+    player_area_ = area_of_cell(px_ >> kTileShift, py_ >> kTileShift);
+    areabyplayer_.fill(false);
+    areabyplayer_[player_area_] = true;
     for (std::uint16_t y = 0; y < w3d::kMapSide; ++y)
         for (std::uint16_t x = 0; x < w3d::kMapSide; ++x) {
             const auto idx = static_cast<std::size_t>(y) * w3d::kMapSide + x;
@@ -278,18 +287,201 @@ void Simulation::update_actors() {
 }
 
 // ------------------------------------------------------------- doors
+//
+// 1992 door model (id_WL_ACT1.C, ported verbatim where the source is
+// unambiguous): doorobjlist state machine (dr_closed/opening/open/
+// closing), doorposition 0..0xffff sliding tics<<10 per tick (64 ticks to
+// open, 64 to close), OPENTICS=300 hold-open then CloseDoor, CloseDoor
+// refuses while anything solid overlaps the doorway, DoorClosing re-opens
+// when something got inside, and the area graph (areaconnect/
+// areabyplayer, BFS from the player's area) gates the door sounds.
+//
+// Documented deviations: (1) the player/actor area number is taken from the
+// cell's plane0 area marker at spawn only (the 1992 release source assigns
+// it only at spawn / on the AMBUSHTILE path; the EXE's move-time update is
+// not in the release); (2) area indices outside 0..36 clamp to 0 instead of
+// indexing out of bounds; (3) the close-refusal box test is symmetric
+// center±MINDIST against the door tile (the 1992 left-edge arithmetic is
+// asymmetric between the east and west side cells).
 
-void Simulation::update_door_timers() {
-    for (std::size_t i = 0; i < door_timers_.size(); ++i) {
-        DoorTimer& tm = door_timers_[i];
-        tm.t += 1;
-        if (tm.t < kDoorTicks)
-            continue;
-        if (tm.was_blocking)  // reference: opening -> unblocks at t >= 64
-            level_.blocking[static_cast<std::size_t>(tm.y) * w3d::kMapSide + tm.x] = false;
-        door_timers_.erase(door_timers_.begin() + static_cast<long>(i));
-        --i;
+int Simulation::area_of_cell(int x, int y) const {
+    const std::uint16_t v = level_.cell0(x, y);
+    if (v >= kAreaTile && v - kAreaTile < kNumAreas)
+        return v - kAreaTile;
+    return 0;
+}
+
+void Simulation::connect_areas() {
+    // 1992 ConnectAreas + RecursiveConnect: mark every area reachable
+    // from the player's area over areaconnect > 0.
+    areabyplayer_.fill(false);
+    areabyplayer_[player_area_] = true;
+    std::vector<int> stack{player_area_};
+    while (!stack.empty()) {
+        const int a = stack.back();
+        stack.pop_back();
+        for (int i = 0; i < kNumAreas; ++i) {
+            if (areaconnect_[static_cast<std::size_t>(a) * kNumAreas + i] &&
+                !areabyplayer_[i]) {
+                areabyplayer_[i] = true;
+                stack.push_back(i);
+            }
+        }
     }
+}
+
+void Simulation::open_door(int i) {
+    Door& d = doors_[static_cast<std::size_t>(i)];
+    if (d.action == 2)  // dr_open: reset the hold-open timer
+        d.ticcount = 0;
+    else
+        d.action = 1;  // dr_opening
+}
+
+void Simulation::close_door(int i) {
+    Door& d = doors_[static_cast<std::size_t>(i)];
+    const int tx = d.x, ty = d.y;
+    // Don't close on anything solid in the doorway (1992 CloseDoor). The
+    // refusal box matches the closed-door solid box in try_move()
+    // (kMinActorDist per axis): a narrower box (1992's 0.5+MINDIST) lets
+    // the close start while the player still overlaps the solid box,
+    // pinning them against the closing door. Deviation 4 from the literal
+    // 1992 box; see the WS7b plan notes.
+    const double md =
+        kMinActorDist / static_cast<double>(kTileGlobal);  // in cells
+    const auto covered = [&](double wx, double wy) {
+        return std::abs(wx - (tx + 0.5)) < md && std::abs(wy - (ty + 0.5)) < md;
+    };
+    if (covered(px_ / static_cast<double>(kTileGlobal),
+                py_ / static_cast<double>(kTileGlobal)))
+        return;
+    for (const auto& a : level_.actors) {
+        if (a.alive && !a.removed && covered(a.wx(), a.wy()))
+            return;
+    }
+    // Door sound only in an area connected to the player's (1992 gate).
+    if (areabyplayer_[area_of_cell(tx, ty)])
+        emit(Event::SfxSound, kCloseDoor, tx + 0.5, ty + 0.5);
+    d.action = 3;  // dr_closing
+    // The door space is solid again while closing.
+    level_.blocking[static_cast<std::size_t>(ty) * w3d::kMapSide + tx] = true;
+}
+
+void Simulation::operate_door(int i) {
+    Door& d = doors_[static_cast<std::size_t>(i)];
+    // 1992 OperateDoor: locked doors need the key bit (dr_lock1..4 ->
+    // keys bit 0..3); locked = NOWAYSND (+ our plan-approved message).
+    if (d.lock >= 1 && d.lock <= 4) {
+        if (!((player_.keys >> (d.lock - 1)) & 1)) {
+            emit(Event::SfxSound, kNoWay, d.x + 0.5, d.y + 0.5);
+            emit_message("That door is locked", d.x + 0.5, d.y + 0.5);
+            return;
+        }
+    }
+    switch (d.action) {
+    case 0:  // dr_closed
+    case 3:  // dr_closing
+        open_door(i);
+        break;
+    case 1:  // dr_opening
+    case 2:  // dr_open
+        close_door(i);
+        break;
+    default:
+        break;
+    }
+}
+
+void Simulation::move_doors() {
+    // 1992 MoveDoors (WL_PLAY.C:1406, before the DoActor list).
+    for (std::size_t i = 0; i < doors_.size(); ++i) {
+        Door& d = doors_[i];
+        const int idx =
+            static_cast<std::size_t>(d.y) * w3d::kMapSide + d.x;
+        switch (d.action) {
+        case 2:  // dr_open: hold OPENTICS, then close
+            if (++d.ticcount >= kDoorOpenTicks)
+                close_door(static_cast<int>(i));
+            break;
+        case 1: {  // dr_opening
+            if (d.position == 0) {
+                // Just starting to open: connect the two areas (1992
+                // DoorOpening). Side cells follow the door orientation:
+                // vertical doors connect east/west, others north/south.
+                const int a1 = d.vertical ? area_of_cell(d.x + 1, d.y)
+                                          : area_of_cell(d.x, d.y + 1);
+                const int a2 = d.vertical ? area_of_cell(d.x - 1, d.y)
+                                          : area_of_cell(d.x, d.y - 1);
+                auto& c12 =
+                    areaconnect_[static_cast<std::size_t>(a1) * kNumAreas + a2];
+                auto& c21 =
+                    areaconnect_[static_cast<std::size_t>(a2) * kNumAreas + a1];
+                if (c12 < 255)
+                    ++c12;
+                if (c21 < 255)
+                    ++c21;
+                connect_areas();
+                if (areabyplayer_[a1])
+                    emit(Event::SfxSound, kOpenDoor, d.x + 0.5, d.y + 0.5);
+            }
+            d.position += 1024;  // tics<<10 with tics = 1
+            if (d.position >= 0xffff) {
+                d.position = 0xffff;
+                d.ticcount = 0;
+                d.action = 2;
+                level_.blocking[idx] = false;  // fully open: passable
+            }
+            break;
+        }
+        case 3: {  // dr_closing
+            // Something got inside the door -> re-open (1992 DoorClosing).
+            const bool player_in = (px_ >> kTileShift) == d.x &&
+                                   (py_ >> kTileShift) == d.y;
+            bool actor_in = false;
+            for (const auto& a : level_.actors) {
+                if (a.alive && !a.removed && a.x == d.x && a.y == d.y) {
+                    actor_in = true;
+                    break;
+                }
+            }
+            if (player_in || actor_in) {
+                open_door(static_cast<int>(i));
+                break;
+            }
+            if (d.position <= 1024) {
+                d.position = 0;
+                d.action = 0;  // dr_closed
+                // Fully closed: disconnect the areas (1992 DoorClosing).
+                const int a1 = d.vertical ? area_of_cell(d.x + 1, d.y)
+                                          : area_of_cell(d.x, d.y + 1);
+                const int a2 = d.vertical ? area_of_cell(d.x - 1, d.y)
+                                          : area_of_cell(d.x, d.y - 1);
+                auto& c12 =
+                    areaconnect_[static_cast<std::size_t>(a1) * kNumAreas + a2];
+                auto& c21 =
+                    areaconnect_[static_cast<std::size_t>(a2) * kNumAreas + a1];
+                if (c12)
+                    --c12;
+                if (c21)
+                    --c21;
+                connect_areas();
+            } else {
+                d.position -= 1024;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+int Simulation::active_doors() const {
+    int n = 0;
+    for (const auto& d : doors_)
+        if (d.action == 1 || d.action == 3)
+            ++n;  // mid-slide (the old timer window)
+    return n;
 }
 
 void Simulation::update_wall_timers() {
@@ -1045,41 +1237,15 @@ void Simulation::do_activate() {
         return;
     }
     if (90 <= m0 && m0 <= 101) {
-        // door
-        if ((m0 == 92 || m0 == 93) && !gold_key()) {
-            // 1992 OperateDoor (idsrc id_WL_ACT1.C): locked doors play
-            // NOWAYSND. WS7b: message-line text (base game has none).
-            emit(Event::SfxSound, kNoWay, x(), y());
-            emit_message("That door is locked", x(), y());
-            return;
-        }
-        if ((m0 == 94 || m0 == 95) && !silver_key()) {
-            emit(Event::SfxSound, kNoWay, x(), y());
-            emit_message("That door is locked", x(), y());
-            return;
-        }
-        const bool has_timer = std::any_of(door_timers_.begin(), door_timers_.end(),
-                                           [&](const DoorTimer& t) {
-                                               return t.x == cx && t.y == cy;
-                                           });
-        if (has_timer)
-            return;
-        const auto idx = static_cast<std::size_t>(cy) * w3d::kMapSide + cx;
-        const bool was_blocking = level_.blocking[idx];
-        if (!was_blocking) {
-            // currently open: the door cannot close onto the player
-            if ((dx > 0 && cx - px <= kDoorCloseGuard) ||
-                (dx < 0 && px - cx - 1 <= kDoorCloseGuard) ||
-                (dy > 0 && cy - py <= kDoorCloseGuard) ||
-                (dy < 0 && py - cy - 1 <= kDoorCloseGuard))
+        // 1992 OperateDoor on the door object for this cell: the lock
+        // check, sound gating and refusal rules live in the door model.
+        for (std::size_t i = 0; i < doors_.size(); ++i) {
+            if (doors_[i].x == cx && doors_[i].y == cy) {
+                operate_door(static_cast<int>(i));
                 return;
-            level_.blocking[idx] = true;  // closing blocks immediately
+            }
         }
-        door_timers_.push_back({static_cast<std::uint16_t>(cx),
-                                static_cast<std::uint16_t>(cy), 0, was_blocking});
-        // 1992 OperateDoor: open/close sounds.
-        emit(Event::SfxSound, was_blocking ? kOpenDoor : kCloseDoor,
-             static_cast<double>(cx) + 0.5, static_cast<double>(cy) + 0.5);
+        return;
     } else if (m1 == 98) {
         // pushwall: must be able to move into the cell behind it
         const bool has_timer = std::any_of(wall_timers_.begin(), wall_timers_.end(),
@@ -1157,8 +1323,8 @@ void Simulation::tick(const SimInput& in) {
         return;  // reference: loadNextLevel(); headless: freeze
     ++tick_count_;
 
+    move_doors();  // 1992 PlayLoop: MoveDoors precedes the DoActor list
     update_actors();
-    update_door_timers();
     update_wall_timers();
     update_face();  // T_Player and T_Attack both start with UpdateFace
 

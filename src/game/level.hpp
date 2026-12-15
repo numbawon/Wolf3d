@@ -55,6 +55,16 @@ struct Level {
     std::array<std::uint16_t, w3d::kMapPlaneCells> plane1{};
     std::array<bool, w3d::kMapPlaneCells> blocking{};  // reference plane2
     std::vector<Actor> actors;
+    // 1992 door spawns (plane0 90..101), WL_GAME.C mapping: even values
+    // -> SpawnDoor(vertical=1, lock=(tile-90)/2), odd values ->
+    // SpawnDoor(vertical=0, lock=(tile-91)/2). The Simulation turns these
+    // into its door state machine.
+    struct DoorSpawn {
+        std::uint16_t x = 0, y = 0;
+        bool vertical = false;
+        int lock = 0;
+    };
+    std::vector<DoorSpawn> doors;
     // player start (cell center + facing)
     bool has_start = false;
     double px = 0.5, py = 0.5, pdx = 0.0, pdy = -1.0;

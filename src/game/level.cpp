@@ -17,6 +17,16 @@ Level Level::from_map(const w3d::Map& m) {
             const std::uint16_t m0 = m.cell0(x, y);
             if (m0 <= 63 || (90 <= m0 && m0 <= 101))
                 lv.blocking[idx] = true;
+            if (90 <= m0 && m0 <= 101) {
+                // 1992 SpawnDoor metadata (WL_GAME.C): even = vertical,
+                // lock = (tile - (vertical ? 90 : 91)) / 2.
+                Level::DoorSpawn ds;
+                ds.x = x;
+                ds.y = y;
+                ds.vertical = (m0 % 2) == 0;
+                ds.lock = (m0 - (ds.vertical ? 90 : 91)) / 2;
+                lv.doors.push_back(ds);
+            }
 
             // entities
             const std::uint16_t m1 = m.cell1(x, y);

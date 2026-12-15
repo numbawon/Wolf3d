@@ -326,6 +326,114 @@ static void test_door_open_close() {
     CHECK_EQ(sim.active_doors(), 0);
 }
 
+// 1992 door model (id_WL_ACT1.C): OPENTICS hold-open auto-close, close
+// refusal on the doorway box, and the area graph (connect on first opening
+// tick / disconnect on full close, sound gated by areabyplayer).
+static void test_door_model_1992() {
+    g_current = "door_model_1992";
+    auto m = make_map();
+    open_rect(m, 4, 10, 9, 14);   // room A (player)
+    open_rect(m, 11, 10, 16, 14); // room B
+    put0(m, 10, 12, 90);          // vertical door (even plane0 value)
+    put0(m, 5, 12, 107 + 1);      // area marker: room A = area 1
+    put0(m, 9, 12, 107 + 1);      // west side cell = area 1
+    put0(m, 11, 12, 107 + 2);     // east side cell = area 2
+    put_start(m, 5, 12);
+    Simulation sim(Level::from_map(m));
+    CHECK_EQ(sim.doors().size(), 1u);
+    CHECK(sim.doors()[0].vertical);
+    CHECK_EQ(sim.doors()[0].lock, 0);
+    CHECK(!sim.area_by_player(2));  // disconnected at spawn
+
+    // Open: the area connects on the first opening tick and the open
+    // sound plays (area 1 is the player's, so the gate passes). Note the
+    // slide starts on the tick AFTER operate (MoveDoors runs before
+    // do_activate in the tick).
+    walk_to_cell_x(sim, 9);
+    SimInput in;
+    in.activate = true;
+    sim.tick(in);
+    CHECK_EQ(sim.active_doors(), 1);
+    tick_n(sim, 1);
+    CHECK(sim.area_by_player(2));
+    bool open_snd = false;
+    for (const auto& e : sim.events())
+        if (e.type == Simulation::Event::SfxSound &&
+            e.sfxIndex == kOpenDoor)
+            open_snd = true;
+    CHECK(open_snd);
+    tick_n(sim, 63);
+    CHECK_EQ(sim.doors()[0].position, 0xffffu);
+    CHECK_EQ(sim.doors()[0].action, 2);  // dr_open
+    CHECK(!sim.level().is_blocking(10, 12));
+
+    // OPENTICS hold-open: 300 ticks in dr_open, then auto-close.
+    tick_n(sim, 299);
+    CHECK_EQ(sim.doors()[0].action, 2);
+    tick_n(sim, 1);
+    CHECK_EQ(sim.doors()[0].action, 3);  // dr_closing (auto)
+    tick_n(sim, 63);
+    CHECK_EQ(sim.doors()[0].action, 3);
+    tick_n(sim, 1);
+    CHECK_EQ(sim.doors()[0].action, 0);  // dr_closed
+    CHECK_EQ(sim.doors()[0].position, 0u);
+    CHECK(sim.level().is_blocking(10, 12));
+    CHECK(!sim.area_by_player(2));  // disconnected on full close
+
+    // Sound gate negative: a door whose sides are not in the player's
+    // area connects but stays silent.
+    auto m2 = make_map();
+    open_rect(m2, 4, 10, 9, 14);
+    open_rect(m2, 11, 10, 16, 14);
+    put0(m2, 10, 12, 90);
+    put0(m2, 9, 12, 107 + 1);
+    put0(m2, 11, 12, 107 + 2);
+    put_start(m2, 5, 12);  // no marker: player area 0
+    Simulation sim2(Level::from_map(m2));
+    walk_to_cell_x(sim2, 9);
+    SimInput in2;
+    in2.activate = true;
+    sim2.tick(in2);
+    tick_n(sim2, 1);
+    CHECK(!sim2.area_by_player(2));  // door links areas 1<->2, not the
+                                     // player's area 0: still disconnected
+    bool snd2 = false;
+    for (const auto& e : sim2.events())
+        if (e.type == Simulation::Event::SfxSound &&
+            (e.sfxIndex == kOpenDoor || e.sfxIndex == kCloseDoor))
+            snd2 = true;
+    CHECK(!snd2);  // unconnected area: silent
+
+    // Close refusal: operate targets the cell IN FRONT of the player, so
+    // a player standing in the doorway is blocked by the OPENTICS
+    // auto-close refusal (1992 CloseDoor), not by a self-operate.
+    auto m3 = make_map();
+    open_rect(m3, 4, 10, 9, 14);
+    open_rect(m3, 11, 10, 16, 14);
+    put0(m3, 10, 12, 90);
+    put_start(m3, 9, 12);  // west of the door, facing east
+    Simulation sim3(Level::from_map(m3));
+    SimInput act;
+    act.activate = true;
+    sim3.tick(act);
+    tick_n(sim3, 64);  // fully open
+    CHECK_EQ(sim3.doors()[0].action, 2);
+    walk_to_cell_x(sim3, 10);  // step into the doorway
+    CHECK_EQ(sim3.doors()[0].action, 2);
+    tick_n(sim3, 300);  // OPENTICS expires; close refused (player in box)
+    CHECK_EQ(sim3.doors()[0].action, 2);
+    CHECK(!sim3.level().is_blocking(10, 12));
+    // Back out of the doorway (walk_to_cell_x walks forward only).
+    SimInput back;
+    back.backward = true;
+    for (int i = 0; i < 50; ++i)
+        sim3.tick(back);
+    CHECK(sim3.x() < 8.0);  // clear of the doorway box
+    tick_n(sim3, 300);       // auto-close now proceeds and completes
+    CHECK_EQ(sim3.doors()[0].action, 0);
+    CHECK(sim3.level().is_blocking(10, 12));
+}
+
 static void test_locked_door() {
     g_current = "locked_door";
     auto m = make_map();
@@ -1832,6 +1940,7 @@ static void test_sndnames_digimap() {
 static Register r_classify("classify_actors", test_classify_actors);
 static Register r_level("level_build_synthetic", test_level_build_synthetic);
 static Register r_door("door_open_close", test_door_open_close);
+static Register r_door92("door_model_1992", test_door_model_1992);
 static Register r_locked("locked_door", test_locked_door);
 static Register r_collect("collect_pickups", test_collect_pickups);
 static Register r_trig1992("1992_trig_tables", test_1992_trig_tables);

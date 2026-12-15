@@ -1047,6 +1047,27 @@ Rebind UI (Controls section of options, full-res modern):
        matrix (guard sight/chase/door-open/shoot; dog bite) verified by
        eye on PNG conversions, all 7 suites green, README + skill
        updated in the same commits as any flag/keymap change.
+   - WS7b DOOR MODEL DONE (2026-12-14): the sim Door state machine is
+     ported from id_WL_ACT1.C: dr_closed/opening/open/closing with
+     doorposition 0..0xffff sliding 1024/tic (64 ticks each way),
+     OPENTICS 300 hold-open then auto-close, close refusal, and the
+     area graph (areaconnect[37][37] seeded at the player's spawn area,
+     ConnectAreas BFS recomputed on every transition, area_by_player
+     query). Open/close SFX gated by areabyplayer; locked doors refuse
+     via operate (NOWAYSND + message line). Level parsing carries the
+     door spawn metadata (plane0 90..101: even = vertical,
+     lock = (tile - base)/2 per WL_GAME.C). Tick order pinned:
+     move_doors before actors (1992 PlayLoop). The renderer's door
+     shift reads doorposition/0xffff. DEVIATION 4: the close refusal
+     box is widened to kMinActorDist (1 cell/axis) to match the
+     closed-door solid box in try_move — the literal 1992 0.5+MINDIST
+     box lets the close start while the player still overlaps the
+     solid box, pinning them against the closing door (found by the
+     door_model_1992 golden, 2026-12-14). Goldens:
+     tests/test_sim.cpp door_model_1992 (open timeline + area connect +
+     gated sound, hold-open/auto-close, silent unconnected area, close
+     refusal); walk_all_maps transcripts unchanged (byte-identical).
+
 8. Screens: level intro, score, death, episode end, high scores (persist).
 9. Rebind UI: action list, capture state, conflict rules, reset, persist.
 10. Polish within scope: F12 screenshot (stb_image_write), difficulty

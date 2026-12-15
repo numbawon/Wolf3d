@@ -652,7 +652,8 @@ void build_frame(Frame& f, const Simulation& sim,
             double sh = 0.0;
             for (const auto& d : sim.doors()) {
                 if (d.x == x && d.y == y) {
-                    sh = d.was_blocking ? d.t / 64.0 : 1.0 - d.t / 64.0;
+                    // 1992 doorposition: 0 = closed, 0xffff = fully open.
+                    sh = std::min(1.0, d.position / 65536.0);
                     break;
                 }
             }

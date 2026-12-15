@@ -26,10 +26,12 @@
 // which broke run-to-run determinism; our sim trades that one byte of
 // fidelity for reproducible goldens (documented in docs/formats.md).
 //
-// The tick order (actors, door timers, pushwall timers, then the 1992
-// player state) is the reference update() port: T_Player does
-// UpdateFace, CheckWeaponChange, Cmd_Use, Cmd_Fire, ControlMovement;
-// T_Attack does UpdateFace, ControlMovement, attack dispatch.
+// The tick order is the 1992 PlayLoop port (pinned): MoveDoors() first
+// (WL_PLAY.C:1406, before the DoActor list), then actor animations /
+// death-scream exits, pushwall timers, then the 1992 player state
+// (T_Player: UpdateFace, CheckWeaponChange, Cmd_Use, Cmd_Fire,
+// ControlMovement; T_Attack: UpdateFace, ControlMovement, attack
+// dispatch).
 //
 // Determinism: pure integer arithmetic in fixed order (the trig tables
 // are built from the 1992 source formula with float32 angle
@@ -61,6 +63,9 @@ inline constexpr int kControlClamp = 100;  // |controlx|,|controly| <= 100/tic
 inline constexpr std::int32_t kMaxSpeed = 0xAFFF;  // MINDIST*2-1 Thrust clamp
 // Frozen reference constants (doors, animations).
 inline constexpr int kDoorTicks = 64;      // door open/close duration
+inline constexpr int kDoorOpenTicks = 300;  // 1992 OPENTICS: hold-open
+inline constexpr int kNumAreas = 37;      // 1992 NUMAREAS (WL_DEF.H)
+inline constexpr int kAreaTile = 107;     // 1992 AREATILE (plane0 marker)
 inline constexpr int kAnimTicks = 8;       // sprite frames per animation step
 // Drop cap: the frame buffer holds kMaxSprites (256) sprite records; the
 // 1992's own MAXSTATS is 400, but beyond 256 our renderer cannot show the
@@ -186,7 +191,7 @@ public:
     [[nodiscard]] int alive_enemies() const;
     [[nodiscard]] int mapon() const { return mapon_; }  // WS7b: HUD level
                                                         // counter (0-based)
-    [[nodiscard]] int active_doors() const { return static_cast<int>(door_timers_.size()); }
+    [[nodiscard]] int active_doors() const;
     [[nodiscard]] int active_pushwalls() const {
         return static_cast<int>(wall_timers_.size());
     }
@@ -218,12 +223,17 @@ public:
     [[nodiscard]] const std::vector<Event>& events() const { return events_; }
     void clearEvents() { events_.clear(); }
 
-    // Door / pushwall timers (reference doorTimers / wallTimers), exposed
-    // read-only for the renderer's per-cell door/pushwall shift state.
-    struct DoorTimer {
-        std::uint16_t x, y;
-        int t;
-        bool was_blocking;  // reference "opening"
+    // 1992 door objects (id_WL_ACT1.C doorobjlist / doorposition): the
+    // state machine + slide position, exposed read-only for the renderer's
+    // per-cell door shift state. Action enum (WL_DEF.H dr_*): 0 closed,
+    // 1 opening, 2 open, 3 closing.
+    struct Door {
+        std::uint16_t x = 0, y = 0;  // door cell
+        bool vertical = false;       // 1992 SpawnDoor vertical flag
+        int lock = 0;                // 0 none; 1..4 = dr_lock1..4 (key bits)
+        int action = 0;
+        int ticcount = 0;            // dr_open hold counter (OPENTICS)
+        std::uint32_t position = 0;  // slide 0..0xffff (tics<<10 per tick)
     };
     struct WallTimer {
         std::uint16_t x, y;
@@ -231,8 +241,11 @@ public:
         std::int16_t dx, dy;
         int steps;
     };
-    [[nodiscard]] const std::vector<DoorTimer>& doors() const {
-        return door_timers_;
+    [[nodiscard]] const std::vector<Door>& doors() const { return doors_; }
+    // 1992 areabyplayer: area i connects to the player's area through
+    // open doors (sound / sight gating). Exposed for tests.
+    [[nodiscard]] bool area_by_player(int area) const {
+        return area >= 0 && area < kNumAreas && areabyplayer_[area];
     }
     [[nodiscard]] const std::vector<WallTimer>& pushwalls() const {
         return wall_timers_;
@@ -281,7 +294,11 @@ private:
     bool spear_ = false;
     int rndindex_ = 0;    // 1992 US_RndT state (fixed seed: deterministic)
 
-    std::vector<DoorTimer> door_timers_;
+    // 1992 doors (id_WL_ACT1.C): state machine + area connectivity.
+    std::vector<Door> doors_;
+    std::array<std::uint8_t, kNumAreas * kNumAreas> areaconnect_{};
+    std::array<bool, kNumAreas> areabyplayer_{};
+    int player_area_ = 0;  // area of the player's spawn cell (plane0 marker)
     std::vector<WallTimer> wall_timers_;
     std::uint64_t tick_count_ = 0;
 
@@ -303,7 +320,14 @@ private:
     void collect_cell(int cx, int cy);
     void do_activate();
     void update_actors();
-    void update_door_timers();
+    // 1992 door model (id_WL_ACT1.C): MoveDoors per tick + the
+    // open/close/operate state machine and area connectivity.
+    void move_doors();
+    void open_door(int i);
+    void close_door(int i);
+    void operate_door(int i);
+    void connect_areas();
+    [[nodiscard]] int area_of_cell(int x, int y) const;
     void update_wall_timers();
 
     // WS7a: 1992 player state machine (idsrc WL_AGENT.C / WL_STATE.C /
