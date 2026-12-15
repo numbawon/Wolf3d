@@ -53,6 +53,8 @@ inline constexpr int kTileShift = 16;              // TILESHIFT
 inline constexpr std::int32_t kTileGlobal = 1 << 16;  // TILEGLOBAL (65536)
 inline constexpr std::int32_t kPlayerSize = 0x5800;  // PLAYERSIZE = MINDIST
 inline constexpr std::int32_t kMinActorDist = 0x10000;  // MINACTORDIST (1 cell)
+inline constexpr std::int32_t kMinSight = 0x18000;  // MINSIGHT (1.5 cells, 16.16)
+inline constexpr std::int32_t kRunSpeed = 6000;  // RUNSPEED (thrustspeed run check)
 inline constexpr int kBaseMove = 35;   // PollControls BASEMOVE (walk)
 inline constexpr int kRunMove = 70;    // PollControls RUNMOVE (Ctrl held)
 inline constexpr int kMoveScale = 150;   // forward + strafe (MOVESCALE)
@@ -188,6 +190,8 @@ public:
     [[nodiscard]] bool attack_active() const { return in_attack_; }
     [[nodiscard]] Difficulty difficulty() const { return difficulty_; }
     [[nodiscard]] bool level_completed() const { return completed_; }
+    // 1992 playstate ex_died: the play loop froze (the death screen is WS8).
+    [[nodiscard]] bool player_dead() const { return player_dead_; }
     [[nodiscard]] int alive_enemies() const;
     [[nodiscard]] int mapon() const { return mapon_; }  // WS7b: HUD level
                                                         // counter (0-based)
@@ -293,6 +297,16 @@ private:
     int mapon_ = 0;       // 1992 mapon (episode-local, 0-based)
     bool spear_ = false;
     int rndindex_ = 0;    // 1992 US_RndT state (fixed seed: deterministic)
+    // 1992 madenoise (WL_PLAY.C): true when the player fired or any actor
+    // took damage this tick — cleared at the top of every tick, so the
+    // player phase (which runs before the AI pass) can alert the AI in the
+    // same tick. SightPlayer skips the CheckSight gate while it is set.
+    bool madenoise_ = false;
+    // 1992 thrustspeed (WL_AGENT.C): the raw per-tick thrust speeds the
+    // player applied (ControlMovement zeroes it, Thrust accumulates).
+    // T_Shoot reads it for the running-penalty hit branch (>= RUNSPEED).
+    std::int32_t thrustspeed_ = 0;
+    bool player_dead_ = false;  // 1992 playstate ex_died: the play loop froze
 
     // 1992 doors (id_WL_ACT1.C): state machine + area connectivity.
     std::vector<Door> doors_;
@@ -325,7 +339,9 @@ private:
     void move_doors();
     // 1992 enemy AI (WS7b): walker state machine (id_WL_ACT2.C tables +
     // WL_STATE.C movement/sight). Slice 1 = spawn dispatch + path walking;
-    // sight/chase/combat land with the next increment (stubs marked).
+    // slice 2 = sight (CheckSight/CheckLine/SightPlayer/FirstSighting),
+    // chase, combat (T_Shoot/T_Bite/DamageActor/TakeDamage) and the
+    // officer/SS/mutant/dog tables. Bosses stay static (TODO: boss AI).
     void ai_init();
     void update_ai();
     void ai_do_actor(Actor& a);
@@ -335,8 +351,17 @@ private:
     void ai_select_chase_dir(Actor& a);
     void ai_select_dodge_dir(Actor& a);
     void ai_move_obj(Actor& a, int move);
+    void ai_t_stand(Actor& a);
     void ai_t_path(Actor& a);
+    void ai_t_chase(Actor& a);
+    void ai_t_dog_chase(Actor& a);
+    void ai_t_shoot(Actor& a);
+    void ai_t_bite(Actor& a);
+    void ai_run_think(Actor& a);
     bool ai_sight_player(Actor& a);
+    [[nodiscard]] bool ai_check_sight(const Actor& a) const;
+    [[nodiscard]] bool ai_check_line(const Actor& a) const;
+    void ai_first_sighting(Actor& a);
     [[nodiscard]] int ai_door_at(int x, int y) const;
     [[nodiscard]] const Actor* ai_actor_at(int x, int y) const;
     void open_door(int i);
@@ -359,6 +384,11 @@ private:
     void knife_attack();
     void damage_actor(Actor* a, int damage);
     void kill_actor(Actor* a);
+    // 1992 TakeDamage (WL_AGENT.C): enemy -> player damage. gd_baby
+    // (our kRecruit — the 4-tier 1992 difficulty collapses to 3 in this
+    // port) quarters the points; health 0 freezes the play loop (the
+    // death screen is WS8).
+    void take_damage(int points);
     // 1992 A_DeathScream, in full: performs the US_RndT draws in the
     // 1992 call order (easter-egg draw on the egg maps, then the guard
     // table draw) and returns the soundname to emit.

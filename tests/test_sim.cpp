@@ -434,17 +434,21 @@ static void test_door_model_1992() {
     CHECK(sim3.level().is_blocking(10, 12));
 }
 
-// 1992 enemy AI slice 1 (WS7b): spawn dispatch (stand vs patrol bands),
-// the walker state machine timing, arrow-driven path walking, the door
-// wait, and the blocked-nodir stop. Sight/chase/combat are slice 2.
+// 1992 enemy AI (WS7b): spawn dispatch (stand vs patrol bands), the walker
+// state machine timing, arrow-driven path walking, the door wait, and the
+// blocked-nodir stop. The player start sits past MINSIGHT and behind each
+// guard's facing — test 4 adds a closed door for the nodir case — so the
+// slice-2 sight/chase does not perturb these patrol goldens; sight/chase/
+// combat get dedicated goldens with this slice.
 static void test_ai_guard_patrol_1992() {
     g_current = "ai_guard_patrol_1992";
     // Patrol band (112 = guard patrol, facing E in the 1992 offset order):
     // path1 + a one-tile shift; arrows east along the corridor.
     {
         auto m = make_map();
-        open_rect(m, 4, 12, 9, 12);
-        put_start(m, 4, 12);
+        open_rect(m, 1, 12, 9, 12);
+        put_start(m, 1, 12);  // far west: past MINSIGHT, behind the guard's
+        // east facing — keeps the slice-2 sight/chase out of the patrol
         put(m, 5, 12, 112);
         put(m, 6, 12, 90 + 0);  // arrow E
         put(m, 7, 12, 90 + 0);
@@ -487,8 +491,8 @@ static void test_ai_guard_patrol_1992() {
     // dr_open, then walks through.
     {
         auto m = make_map();
-        open_rect(m, 4, 12, 9, 12);
-        put_start(m, 4, 12);
+        open_rect(m, 1, 12, 9, 12);
+        put_start(m, 1, 12);  // far west, out of the guard's sight (above)
         put(m, 5, 12, 112);
         put0(m, 8, 12, 90);  // door in the path (plane0 door band)
         put(m, 6, 12, 90);
@@ -511,8 +515,10 @@ static void test_ai_guard_patrol_1992() {
     // Blocked: no arrows past the corridor end -> nodir, guard stops.
     {
         auto m = make_map();
-        open_rect(m, 4, 12, 9, 12);
-        put_start(m, 4, 12);
+        open_rect(m, 1, 12, 9, 12);
+        put_start(m, 1, 12);  // far west, out of the guard's sight (above)
+        put0(m, 2, 12, 90);   // closed door: the dead-end nodir has no facing
+        // gate, so this blocks the CheckLine back to the player
         put(m, 5, 12, 112);
         Simulation sim(Level::from_map(m));
         const Actor* g = nullptr;
@@ -526,6 +532,114 @@ static void test_ai_guard_patrol_1992() {
 }
 
 static Register r_ai1992("ai_guard_patrol_1992", test_ai_guard_patrol_1992);
+
+// 1992 enemy AI slice 2 (WS7b): the SightPlayer reaction delay into
+// FirstSighting and the chase, the enemy T_Shoot damage to the player, and
+// the dog T_Bite. Fixed-seed goldens captured from the headless sim.
+static void test_ai_sight_combat_1992() {
+    g_current = "ai_sight_combat_1992";
+    // A) A stand guard facing the player (2 tiles east, clear line) spots
+    // them on tick 1 and arms the SightPlayer reaction delay
+    // (temp2 = 1 + rnd8()/4 = 28 on this seed). The delay counts down and
+    // FirstSighting fires on tick 29: into chase1 at SPDPATROL*3 with the
+    // halt shout and FL_ATTACKMODE|FL_FIRSTATTACK — then the chase closes
+    // on the player.
+    {
+        auto m = make_map();
+        open_rect(m, 4, 10, 14, 14);
+        put_start(m, 8, 12);
+        put(m, 6, 12, 108);
+        Simulation sim(Level::from_map(m));
+        const Actor* g = nullptr;
+        for (const auto& a : sim.level().actors)
+            if (a.spawn_value == 108)
+                g = &a;
+        CHECK(g != nullptr);
+        if (!g)
+            return;
+        sim.tick({});  // tick 1: spotted, reaction delay armed
+        CHECK_EQ(g->ai_state, 0);   // kWStand while the delay counts down
+        CHECK_EQ(g->ai_temp2, 28);  // 1 + rnd8()/4, fixed seed
+        bool saw_halt = false;
+        for (int i = 0; i < 28; ++i) {  // ticks 2..29
+            sim.tick({});
+            for (const auto& e : sim.events())
+                if (e.type == Simulation::Event::SfxSound &&
+                    e.sfxIndex == kHalt)
+                    saw_halt = true;
+        }
+        CHECK_EQ(g->ai_state, 18);   // kWChase1
+        CHECK_EQ(g->ai_speed, 1536);  // SPDPATROL * 3
+        CHECK_EQ(g->ai_flags, 6);     // FL_ATTACKMODE|FL_FIRSTATTACK
+        CHECK_EQ(g->ai_temp2, 0);
+        CHECK(saw_halt);              // the guard's halt shout
+        tick_n(sim, 5);               // a few chase ticks
+        CHECK(g->ax > 6 * 65536 + 32768);  // closing on the player (east)
+    }
+    // B) A guard adjacent to the player (east) spots them, chases, rolls a
+    // hit on the T_Chase shoot check and drops into the shoot chain;
+    // T_Shoot lands on the shoot2 exit (tick 87): dist < 2 -> rnd8()>>2 =
+    // 41 on this seed, with the Nazi fire sound.
+    {
+        auto m = make_map();
+        open_rect(m, 4, 10, 14, 14);
+        put_start(m, 8, 12);
+        put(m, 7, 12, 108);
+        Simulation sim(Level::from_map(m));
+        bool nazi_fire = false;
+        int prev_hp = sim.player().health;
+        bool shot = false;
+        for (int t = 0; t < 130 && !shot; ++t) {
+            sim.tick({});
+            for (const auto& e : sim.events())
+                if (e.type == Simulation::Event::SfxSound &&
+                    e.sfxIndex == kNaziFire)
+                    nazi_fire = true;
+            if (sim.player().health < prev_hp)
+                shot = true;
+            prev_hp = sim.player().health;
+        }
+        CHECK(shot);
+        CHECK_EQ(sim.player().health, 59);  // 100 - 41 (rnd8()>>2, dist<2)
+        CHECK(nazi_fire);                   // the guard's fire sound
+    }
+    // C) A patrol dog adjacent to the player (east) spots them on tick 14:
+    // FirstSighting -> chase at SPDDOG*2 with the bark; being within
+    // MINACTORDIST it drops into the jump/bite chain, and T_Bite (the
+    // jump2 exit, tick 35) rolls rnd8() < 180 -> rnd8()>>4 = 1 on this
+    // seed, with the JAB sound. One bite lands in the window.
+    {
+        auto m = make_map();
+        open_rect(m, 4, 10, 14, 14);
+        put_start(m, 8, 12);
+        put(m, 7, 12, 138);
+        Simulation sim(Level::from_map(m));
+        const Actor* d = nullptr;
+        for (const auto& a : sim.level().actors)
+            if (a.spawn_value == 138)
+                d = &a;
+        CHECK(d != nullptr);
+        bool bark = false, jab = false;
+        for (int t = 0; t < 60; ++t) {
+            sim.tick({});
+            for (const auto& e : sim.events())
+                if (e.type == Simulation::Event::SfxSound) {
+                    if (e.sfxIndex == kDogBark)
+                        bark = true;
+                    if (e.sfxIndex == kDogAttack)
+                        jab = true;
+                }
+        }
+        CHECK(bark);                       // the dog's FirstSighting shout
+        CHECK(jab);                        // the JAB sound (T_Bite)
+        CHECK_EQ(sim.player().health, 99);  // 100 - 1 (rnd8()>>4)
+        if (d)
+            CHECK_EQ(d->ai_speed, 3000);   // SPDDOG * 2
+    }
+}
+
+static Register r_aisight_combat("ai_sight_combat_1992",
+                                 test_ai_sight_combat_1992);
 
 static void test_locked_door() {
     g_current = "locked_door";
@@ -732,7 +846,10 @@ static void test_shoot_kills() {
     if (!guard)
         return;
     CHECK_EQ(guard->sprite, 90);  // first death frame
-    CHECK_EQ(guard->hitpoints, -61);  // fixed-seed second shot: 62 dmg
+    CHECK_EQ(guard->hitpoints, -31);  // fixed-seed second shot: 32 dmg — the
+    // guard is in combat now (the first shot's FirstSighting set
+    // FL_ATTACKMODE), so damage_actor's non-combat doubling no longer
+    // applies (slice 2; the 1992 DamageActor fudge)
     // Kill drop (PlaceItemType bo_clip2): appended at the guard's cell,
     // sprite 28, carrying the clip2 effect (+4, not the def's +8).
     CHECK_EQ(sim.thing_count(), 2);
@@ -746,8 +863,9 @@ static void test_shoot_kills() {
     // The death scream (A_DeathScream) is the die1 state's EXIT action:
     // 14 ticks after the kill (tick 51) on the pinned PlayLoop order —
     // update_actors runs after the player, so the countdown decrements on
-    // the kill tick itself — sound 76 = the guard table
-    // {29,22,25,73,74,76,77,78}[rnd%8] on this seed, at the guard's cell.
+    // the kill tick itself — sound 22 = the guard table
+    // {29,22,25,73,74,76,77,78}[rnd%8]; the live AI's madenoise-hearing
+    // draws shift the stream off the slice-1 seed onto index 1 (slice 2).
     tick_n(sim, 13, fire);  // tick 50: one tick before the scream
     int scream = -1;
     double sx = 0, sy = 0;
@@ -758,7 +876,7 @@ static void test_shoot_kills() {
             sx = e.wx;
             sy = e.wy;
         }
-    CHECK_EQ(scream, 76);
+    CHECK_EQ(scream, 22);
     CHECK_EQ(sx, 7.5);
     CHECK_EQ(sy, 12.5);
     CHECK_EQ(guard->scream_ticks, -1);  // already screamed

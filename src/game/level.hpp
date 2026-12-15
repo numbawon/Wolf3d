@@ -57,7 +57,16 @@ struct Actor {
     int ai_ticcount = 0;
     int ai_area = 0;
     int ai_distance = 0;
-    std::uint16_t ai_flags = 0;  // FL_AMBUSH (1) / FL_FIRSTATTACK (2)
+    std::uint16_t ai_flags = 0;  // FL_AMBUSH (1) / FL_FIRSTATTACK (2) /
+                                 // FL_ATTACKMODE (4, slice 2)
+    // 1992 temp2: the SightPlayer reaction-delay countdown (ticks left
+    // before FirstSighting fires once the actor has reacted).
+    int ai_temp2 = 0;
+    // 1992 FL_VISABLE: the actor was in the previous frame's vislist (the
+    // renderer's draw pass sets it; T_Shoot reads it for the dodge-adjusted
+    // hit chance). Stays false until the renderer wiring lands — headless
+    // runs and the test suites therefore use the not-visible hit branch.
+    bool ai_visible = false;
     // current rendered sprite (main sprite or animation frame)
     std::uint16_t sprite = 0;
 

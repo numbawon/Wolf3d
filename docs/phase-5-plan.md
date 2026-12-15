@@ -1083,6 +1083,36 @@ Rebind UI (Controls section of options, full-res modern):
      tests/test_sim.cpp door_model_1992 (open timeline + area connect +
      gated sound, hold-open/auto-close, silent unconnected area, close
      refusal); walk_all_maps transcripts unchanged (byte-identical).
+  - WS7b AI SLICE 2 DONE (2026-12-14): full enemy AI for the five regular
+    classes (guard/officer/SS/dog/mutant; bosses stay static, TODO with
+    boss AI). Sight: CheckSight (area gate, MINSIGHT auto-sight, cardinal
+    facing gate, CheckLine trace), CheckLine (x- then y-major 1/256 trace;
+    the 1992 door-unit quirk replicated exactly), SightPlayer (per-class
+    temp2 reaction delay, madenoise hearing, ambush requires CheckSight),
+    FirstSighting (per-class shout + chase state + speed multiplier
+    guard x3 / officer x5 / SS x4 / dog x2 / mutant x3 +
+    FL_ATTACKMODE|FL_FIRSTATTACK). Chase: SelectChaseDir/SelectDodgeDir,
+    T_Chase (shoot-chance roll into the shoot chain, else dodge-move).
+    Combat: T_Shoot (hitchance by player speed/FL_VISABLE, damage by
+    distance band), T_Bite (dog jump2 exit; MINACTORDIST box + 180/256
+    roll), DamageActor (madenoise, non-combat double-damage fudge, pain
+    state by hitpoint parity), TakeDamage (kRecruit quartering, health 0
+    freezes the loop). The dog/officer/SS/mutant walker tables incl. the
+    dog jump/bite chain. DEVIATION 6: the 1992 SpawnStand switch has no
+    en_dog case (stand-dog tiles fall through and corrupt the previously
+    spawned object); this port spawns a stand-state dog at SPDDOG. BUGFIX:
+    CheckLine's pre-advance was ++xt2/++yt2 instead of xt2 += xstep /
+    yt2 += ystep — leftward/upward traces ran the coordinate to -inf (the
+    int wrap let them "finish" after billions of iterations: a ~3 s/tick
+    stall on E1M2, found with the walk probe). Goldens: test_sim.cpp
+    ai_sight_combat_1992 (sight -> temp2 -> FirstSighting -> chase; enemy
+    T_Shoot damage; dog T_Bite), fixed-seed from the headless sim.
+    shoot_kills re-pinned for slice 2: the guard is in combat after the
+    first shot (FL_ATTACKMODE), so the second shot is not doubled (-31,
+    not -61) and the live AI's madenoise draws shift the scream to index 1
+    (22, not 76). ai_guard_patrol_1992's player start moved past MINSIGHT
+    and behind each guard's facing (test 4 adds a closed door) so the
+    patrol goldens stay isolated from the new sight. All 7 suites green.
 
 8. Screens: level intro, score, death, episode end, high scores (persist).
 9. Rebind UI: action list, capture state, conflict rules, reset, persist.

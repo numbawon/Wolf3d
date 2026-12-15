@@ -523,6 +523,7 @@ void Simulation::update_wall_timers() {
 // turning exactly like the original); then forward (angle, M*150) or
 // backward (angle+180, M*100).
 void Simulation::control_movement(const SimInput& in) {
+    thrustspeed_ = 0;  // 1992 ControlMovement zeroes it; Thrust accumulates
     const int m = in.run ? kRunMove : kBaseMove;
     int controly = 0;
     if (in.forward)
@@ -604,6 +605,9 @@ void Simulation::control_movement(const SimInput& in) {
 // a render-side effect and is not modeled; the EXITTILE check maps to
 // our activate-based elevator exit.)
 void Simulation::thrust(int angle, std::int32_t speed) {
+    // 1992 Thrust: thrustspeed += speed BEFORE the bound clamp (T_Shoot's
+    // run check reads the raw applied speeds: walk 5249 / run 10499).
+    thrustspeed_ += speed;
     if (speed >= 2 * kPlayerSize)
         speed = kMaxSpeed;  // 0xAFFF = MINDIST*2-1
     const std::int32_t xmove = fixed_by_frac(speed, trig_.cost(angle));
@@ -1044,6 +1048,9 @@ void Simulation::gun_attack() {
         default:
             break;
     }
+    // 1992 FireGun: the shot is heard everywhere — madenoise alerts the
+    // AI in this same tick (the player phase runs before the AI pass).
+    madenoise_ = true;
     std::int32_t nx = 0;
     const Actor* t = find_shoot_target(&nx, true);
     if (!t)
@@ -1078,17 +1085,6 @@ void Simulation::knife_attack() {
     if (!t || nx > kKnifeRange)
         return;  // missed
     damage_actor(const_cast<Actor*>(t), rnd8() >> 4);
-}
-
-// 1992 DamageActor (idsrc id_WL_STATE.C): double damage against an
-// actor that is not in attack mode. Our enemies never enter combat
-// mode (no enemy AI), so the fudge is always on (docs/formats.md).
-// Pain states are visual-only in the 1992 and are not modeled.
-void Simulation::damage_actor(Actor* a, int damage) {
-    damage <<= 1;
-    a->hitpoints -= damage;
-    if (a->hitpoints <= 0)
-        kill_actor(a);
 }
 
 // 1992 KillActor (idsrc id_WL_STATE.C): GivePoints, the die1 state
@@ -1320,9 +1316,13 @@ double Simulation::ray_distance(double x, double y, double dx, double dy) const 
 
 void Simulation::tick(const SimInput& in) {
     events_.clear();  // events() reports the most recent tick only
-    if (completed_)
-        return;  // reference: loadNextLevel(); headless: freeze
+    if (completed_ || player_dead_)
+        return;  // reference: loadNextLevel()/ex_died; headless: freeze
     ++tick_count_;
+    // 1992 PlayLoop: madenoise is cleared right before MoveDoors, so the
+    // player phase (DoActor object 0) can set it for the AI pass in the
+    // same tick.
+    madenoise_ = false;
 
     move_doors();  // 1992 PlayLoop: MoveDoors precedes the DoActor list
     update_wall_timers();
@@ -1349,12 +1349,14 @@ void Simulation::tick(const SimInput& in) {
 }
 
 // ------------------------------------------------------------- AI (1992)
-// WS7b slice 1: the enemy state machine + tile-world movement, ported from
-// the 1992 release source: WL_STATE.C (NewState/TryWalk/SelectPathDir/
-// SelectChaseDir/SelectDodgeDir/MoveObj), WL_PLAY.C (DoActor) and WL_ACT2.C
-// (walker state tables, SpawnStand/SpawnPatrol). Sight (CheckSight/
-// CheckLine/SightPlayer/FirstSighting), chase and combat land with the next
-// increment: ai_sight_player and the stand/chase thinks are stubs until then.
+// WS7b slice 2: the full enemy AI, ported from the 1992 release source:
+// WL_STATE.C (NewState/TryWalk/SelectPathDir/SelectChaseDir/
+// SelectDodgeDir/MoveObj/CheckSight/CheckLine/SightPlayer/FirstSighting/
+// DamageActor), WL_PLAY.C (DoActor), WL_ACT2.C (the per-class state
+// tables, T_Stand/T_Path/T_Chase/T_DogChase/T_Shoot/T_Bite) and
+// WL_AGENT.C (TakeDamage). Slice 1 landed the state machine + tile
+// movement + spawn dispatch; this increment adds sight, chase, combat and
+// the officer/SS/mutant/dog tables. Bosses stay static (TODO: boss AI).
 
 namespace {
 
@@ -1396,8 +1398,19 @@ constexpr int kDiagonal[9][9] = {
     {kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir,
      kDirNoDir, kDirNoDir, kDirNoDir}};
 
-enum AiThink { kAiThinkNone = 0, kAiThinkStand, kAiThinkPath, kAiThinkChase };
-enum AiAction { kAiActNone = 0, kAiActShoot, kAiActDeathScream };
+enum AiThink {
+    kAiThinkNone = 0,
+    kAiThinkStand,
+    kAiThinkPath,
+    kAiThinkChase,
+    kAiThinkDogChase
+};
+enum AiAction {
+    kAiActNone = 0,
+    kAiActShoot,
+    kAiActBite,
+    kAiActDeathScream
+};
 
 struct AiStateS {
     int tictime;
@@ -1406,10 +1419,12 @@ struct AiStateS {
     unsigned char action;
 };
 
-// Walker state table: guard/officer/SS/mutant share this shape (idsrc
-// WL_ACT2.C s_grd*/s_ofc*/s_ss*/s_mut* rows: 20/15-tic path states with
-// 5-tic rests, 10-tic pains, 20-tic shoot states, 10/8-tic chase states
-// with 3-tic rests, 15-tic die states).
+// Union state IDs — every per-class table is indexed by these, so a state
+// index stored on an actor is table-relative and ai_table() picks the rows.
+// (idsrc WL_ACT2.C: the classes share the path/pain/chase shapes but differ
+// in the shoot chains — officer 3, mutant 4 (two T_Shoot exits), SS 9
+// (four T_Shoot exits) — the die-chain lengths (guard 4, officer/mutant 5,
+// SS 4, dog 4-with-a-15-tic-dead) and the dog's jump/bite chain.)
 enum AiWalk {
     kWStand = 0,
     kWPath1,
@@ -1423,59 +1438,297 @@ enum AiWalk {
     kWShoot1,
     kWShoot2,
     kWShoot3,
+    kWShoot4,
+    kWShoot5,
+    kWShoot6,
+    kWShoot7,
+    kWShoot8,
+    kWShoot9,
     kWChase1,
     kWChase1s,
     kWChase2,
     kWChase3,
     kWChase3s,
     kWChase4,
+    kWDogJump1,
+    kWDogJump2,
+    kWDogJump3,
+    kWDogJump4,
+    kWDogJump5,
     kWDie1,
     kWDie2,
     kWDie3,
-    kWDie4
+    kWDie4,
+    kWDie5,
+    kAiStateCount
 };
 
-constexpr AiStateS kAiWalker[] = {
-    {0, kWStand, kAiThinkStand, kAiActNone},
-    {20, kWPath1s, kAiThinkPath, kAiActNone},
-    {5, kWPath2, kAiThinkNone, kAiActNone},
-    {15, kWPath3, kAiThinkPath, kAiActNone},
-    {20, kWPath3s, kAiThinkPath, kAiActNone},
-    {5, kWPath4, kAiThinkNone, kAiActNone},
-    {15, kWPath1, kAiThinkPath, kAiActNone},
-    {10, kWChase1, kAiThinkNone, kAiActNone},
-    {10, kWChase1, kAiThinkNone, kAiActNone},
-    {20, kWShoot2, kAiThinkNone, kAiActNone},
-    {20, kWShoot3, kAiThinkNone, kAiActShoot},
-    {20, kWChase1, kAiThinkNone, kAiActNone},
-    {10, kWChase1s, kAiThinkChase, kAiActNone},
-    {3, kWChase2, kAiThinkNone, kAiActNone},
-    {8, kWChase3, kAiThinkChase, kAiActNone},
-    {10, kWChase3s, kAiThinkChase, kAiActNone},
-    {3, kWChase4, kAiThinkNone, kAiActNone},
-    {8, kWChase1, kAiThinkChase, kAiActNone},
-    {15, kWDie2, kAiThinkNone, kAiActDeathScream},
-    {15, kWDie3, kAiThinkNone, kAiActNone},
-    {15, kWDie4, kAiThinkNone, kAiActNone},
-    {0, kWDie4, kAiThinkNone, kAiActNone}};
+// Filler row for state IDs a class never enters (tictime 0 + no think =
+// inert if ever reached). Tables are written sequentially in AiWalk order
+// (MSVC rejects C-style array designators).
+constexpr AiStateS kAiFiller = {0, kWStand, kAiThinkNone, kAiActNone};
+
+// Guard table (idsrc WL_ACT2.C s_grd*): 20/15-tic path states with 5-tic
+// rests, 10-tic pains -> chase1, 20-tic shoot chain (T_Shoot on the shoot2
+// exit), 10/8-tic chase states with 3-tic rests, 15-tic die chain.
+constexpr AiStateS kGuardTable[kAiStateCount] = {
+    /*kWStand  */ {0, kWStand, kAiThinkStand, kAiActNone},
+    /*kWPath1  */ {20, kWPath1s, kAiThinkPath, kAiActNone},
+    /*kWPath1s */ {5, kWPath2, kAiThinkNone, kAiActNone},
+    /*kWPath2  */ {15, kWPath3, kAiThinkPath, kAiActNone},
+    /*kWPath3  */ {20, kWPath3s, kAiThinkPath, kAiActNone},
+    /*kWPath3s */ {5, kWPath4, kAiThinkNone, kAiActNone},
+    /*kWPath4  */ {15, kWPath1, kAiThinkPath, kAiActNone},
+    /*kWPain   */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWPain1  */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWShoot1 */ {20, kWShoot2, kAiThinkNone, kAiActNone},
+    /*kWShoot2 */ {20, kWShoot3, kAiThinkNone, kAiActShoot},
+    /*kWShoot3 */ {20, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWShoot4 */ kAiFiller,
+    /*kWShoot5 */ kAiFiller,
+    /*kWShoot6 */ kAiFiller,
+    /*kWShoot7 */ kAiFiller,
+    /*kWShoot8 */ kAiFiller,
+    /*kWShoot9 */ kAiFiller,
+    /*kWChase1 */ {10, kWChase1s, kAiThinkChase, kAiActNone},
+    /*kWChase1s*/ {3, kWChase2, kAiThinkNone, kAiActNone},
+    /*kWChase2 */ {8, kWChase3, kAiThinkChase, kAiActNone},
+    /*kWChase3 */ {10, kWChase3s, kAiThinkChase, kAiActNone},
+    /*kWChase3s*/ {3, kWChase4, kAiThinkNone, kAiActNone},
+    /*kWChase4 */ {8, kWChase1, kAiThinkChase, kAiActNone},
+    /*kWDogJump1*/ kAiFiller,
+    /*kWDogJump2*/ kAiFiller,
+    /*kWDogJump3*/ kAiFiller,
+    /*kWDogJump4*/ kAiFiller,
+    /*kWDogJump5*/ kAiFiller,
+    /*kWDie1   */ {15, kWDie2, kAiThinkNone, kAiActDeathScream},
+    /*kWDie2   */ {15, kWDie3, kAiThinkNone, kAiActNone},
+    /*kWDie3   */ {15, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie4   */ {0, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie5   */ kAiFiller,
+};
+
+// Officer table (s_ofc*): 6/20/10-tic shoot chain (T_Shoot on shoot2),
+// 11-tic die chain of five.
+constexpr AiStateS kOfficerTable[kAiStateCount] = {
+    /*kWStand  */ {0, kWStand, kAiThinkStand, kAiActNone},
+    /*kWPath1  */ {20, kWPath1s, kAiThinkPath, kAiActNone},
+    /*kWPath1s */ {5, kWPath2, kAiThinkNone, kAiActNone},
+    /*kWPath2  */ {15, kWPath3, kAiThinkPath, kAiActNone},
+    /*kWPath3  */ {20, kWPath3s, kAiThinkPath, kAiActNone},
+    /*kWPath3s */ {5, kWPath4, kAiThinkNone, kAiActNone},
+    /*kWPath4  */ {15, kWPath1, kAiThinkPath, kAiActNone},
+    /*kWPain   */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWPain1  */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWShoot1 */ {6, kWShoot2, kAiThinkNone, kAiActNone},
+    /*kWShoot2 */ {20, kWShoot3, kAiThinkNone, kAiActShoot},
+    /*kWShoot3 */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWShoot4 */ kAiFiller,
+    /*kWShoot5 */ kAiFiller,
+    /*kWShoot6 */ kAiFiller,
+    /*kWShoot7 */ kAiFiller,
+    /*kWShoot8 */ kAiFiller,
+    /*kWShoot9 */ kAiFiller,
+    /*kWChase1 */ {10, kWChase1s, kAiThinkChase, kAiActNone},
+    /*kWChase1s*/ {3, kWChase2, kAiThinkNone, kAiActNone},
+    /*kWChase2 */ {8, kWChase3, kAiThinkChase, kAiActNone},
+    /*kWChase3 */ {10, kWChase3s, kAiThinkChase, kAiActNone},
+    /*kWChase3s*/ {3, kWChase4, kAiThinkNone, kAiActNone},
+    /*kWChase4 */ {8, kWChase1, kAiThinkChase, kAiActNone},
+    /*kWDogJump1*/ kAiFiller,
+    /*kWDogJump2*/ kAiFiller,
+    /*kWDogJump3*/ kAiFiller,
+    /*kWDogJump4*/ kAiFiller,
+    /*kWDogJump5*/ kAiFiller,
+    /*kWDie1   */ {11, kWDie2, kAiThinkNone, kAiActDeathScream},
+    /*kWDie2   */ {11, kWDie3, kAiThinkNone, kAiActNone},
+    /*kWDie3   */ {11, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie4   */ {11, kWDie5, kAiThinkNone, kAiActNone},
+    /*kWDie5   */ {0, kWDie5, kAiThinkNone, kAiActNone},
+};
+
+// Mutant table (s_mut*): 6/20/10/20-tic shoot chain with T_Shoot on the
+// shoot1 AND shoot3 exits (the mutant fires twice per attack), 7-tic die
+// chain of five.
+constexpr AiStateS kMutantTable[kAiStateCount] = {
+    /*kWStand  */ {0, kWStand, kAiThinkStand, kAiActNone},
+    /*kWPath1  */ {20, kWPath1s, kAiThinkPath, kAiActNone},
+    /*kWPath1s */ {5, kWPath2, kAiThinkNone, kAiActNone},
+    /*kWPath2  */ {15, kWPath3, kAiThinkPath, kAiActNone},
+    /*kWPath3  */ {20, kWPath3s, kAiThinkPath, kAiActNone},
+    /*kWPath3s */ {5, kWPath4, kAiThinkNone, kAiActNone},
+    /*kWPath4  */ {15, kWPath1, kAiThinkPath, kAiActNone},
+    /*kWPain   */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWPain1  */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWShoot1 */ {6, kWShoot2, kAiThinkNone, kAiActShoot},
+    /*kWShoot2 */ {20, kWShoot3, kAiThinkNone, kAiActNone},
+    /*kWShoot3 */ {10, kWShoot4, kAiThinkNone, kAiActShoot},
+    /*kWShoot4 */ {20, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWShoot5 */ kAiFiller,
+    /*kWShoot6 */ kAiFiller,
+    /*kWShoot7 */ kAiFiller,
+    /*kWShoot8 */ kAiFiller,
+    /*kWShoot9 */ kAiFiller,
+    /*kWChase1 */ {10, kWChase1s, kAiThinkChase, kAiActNone},
+    /*kWChase1s*/ {3, kWChase2, kAiThinkNone, kAiActNone},
+    /*kWChase2 */ {8, kWChase3, kAiThinkChase, kAiActNone},
+    /*kWChase3 */ {10, kWChase3s, kAiThinkChase, kAiActNone},
+    /*kWChase3s*/ {3, kWChase4, kAiThinkNone, kAiActNone},
+    /*kWChase4 */ {8, kWChase1, kAiThinkChase, kAiActNone},
+    /*kWDogJump1*/ kAiFiller,
+    /*kWDogJump2*/ kAiFiller,
+    /*kWDogJump3*/ kAiFiller,
+    /*kWDogJump4*/ kAiFiller,
+    /*kWDogJump5*/ kAiFiller,
+    /*kWDie1   */ {7, kWDie2, kAiThinkNone, kAiActDeathScream},
+    /*kWDie2   */ {7, kWDie3, kAiThinkNone, kAiActNone},
+    /*kWDie3   */ {7, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie4   */ {7, kWDie5, kAiThinkNone, kAiActNone},
+    /*kWDie5   */ {0, kWDie5, kAiThinkNone, kAiActNone},
+};
+
+// SS table (s_ss*): 20/20/10 then four 10-tic states with T_Shoot on the
+// even exits (shoot2/4/6/8 — the SS burst-fires), 15-tic die chain of four.
+constexpr AiStateS kSSTable[kAiStateCount] = {
+    /*kWStand  */ {0, kWStand, kAiThinkStand, kAiActNone},
+    /*kWPath1  */ {20, kWPath1s, kAiThinkPath, kAiActNone},
+    /*kWPath1s */ {5, kWPath2, kAiThinkNone, kAiActNone},
+    /*kWPath2  */ {15, kWPath3, kAiThinkPath, kAiActNone},
+    /*kWPath3  */ {20, kWPath3s, kAiThinkPath, kAiActNone},
+    /*kWPath3s */ {5, kWPath4, kAiThinkNone, kAiActNone},
+    /*kWPath4  */ {15, kWPath1, kAiThinkPath, kAiActNone},
+    /*kWPain   */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWPain1  */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWShoot1 */ {20, kWShoot2, kAiThinkNone, kAiActNone},
+    /*kWShoot2 */ {20, kWShoot3, kAiThinkNone, kAiActShoot},
+    /*kWShoot3 */ {10, kWShoot4, kAiThinkNone, kAiActNone},
+    /*kWShoot4 */ {10, kWShoot5, kAiThinkNone, kAiActShoot},
+    /*kWShoot5 */ {10, kWShoot6, kAiThinkNone, kAiActNone},
+    /*kWShoot6 */ {10, kWShoot7, kAiThinkNone, kAiActShoot},
+    /*kWShoot7 */ {10, kWShoot8, kAiThinkNone, kAiActNone},
+    /*kWShoot8 */ {10, kWShoot9, kAiThinkNone, kAiActShoot},
+    /*kWShoot9 */ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWChase1 */ {10, kWChase1s, kAiThinkChase, kAiActNone},
+    /*kWChase1s*/ {3, kWChase2, kAiThinkNone, kAiActNone},
+    /*kWChase2 */ {8, kWChase3, kAiThinkChase, kAiActNone},
+    /*kWChase3 */ {10, kWChase3s, kAiThinkChase, kAiActNone},
+    /*kWChase3s*/ {3, kWChase4, kAiThinkNone, kAiActNone},
+    /*kWChase4 */ {8, kWChase1, kAiThinkChase, kAiActNone},
+    /*kWDogJump1*/ kAiFiller,
+    /*kWDogJump2*/ kAiFiller,
+    /*kWDogJump3*/ kAiFiller,
+    /*kWDogJump4*/ kAiFiller,
+    /*kWDogJump5*/ kAiFiller,
+    /*kWDie1   */ {15, kWDie2, kAiThinkNone, kAiActDeathScream},
+    /*kWDie2   */ {15, kWDie3, kAiThinkNone, kAiActNone},
+    /*kWDie3   */ {15, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie4   */ {0, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie5   */ kAiFiller,
+};
+
+// Dog table (s_dog*): the walker path chain, the jump/bite attack chain
+// (T_Bite on the jump2 exit, then back to chase1), the T_DogChase chase
+// chain, and a die chain ending in a 15-tic self-looping corpse. No pain
+// states — dogs have 1 hit point (starthitpoints) and always die.
+constexpr AiStateS kDogTable[kAiStateCount] = {
+    /*kWStand  */ {0, kWStand, kAiThinkStand, kAiActNone},
+    /*kWPath1  */ {20, kWPath1s, kAiThinkPath, kAiActNone},
+    /*kWPath1s */ {5, kWPath2, kAiThinkNone, kAiActNone},
+    /*kWPath2  */ {15, kWPath3, kAiThinkPath, kAiActNone},
+    /*kWPath3  */ {20, kWPath3s, kAiThinkPath, kAiActNone},
+    /*kWPath3s */ {5, kWPath4, kAiThinkNone, kAiActNone},
+    /*kWPath4  */ {15, kWPath1, kAiThinkPath, kAiActNone},
+    /*kWPain   */ kAiFiller,
+    /*kWPain1  */ kAiFiller,
+    /*kWShoot1 */ kAiFiller,
+    /*kWShoot2 */ kAiFiller,
+    /*kWShoot3 */ kAiFiller,
+    /*kWShoot4 */ kAiFiller,
+    /*kWShoot5 */ kAiFiller,
+    /*kWShoot6 */ kAiFiller,
+    /*kWShoot7 */ kAiFiller,
+    /*kWShoot8 */ kAiFiller,
+    /*kWShoot9 */ kAiFiller,
+    /*kWChase1 */ {10, kWChase1s, kAiThinkDogChase, kAiActNone},
+    /*kWChase1s*/ {3, kWChase2, kAiThinkNone, kAiActNone},
+    /*kWChase2 */ {8, kWChase3, kAiThinkDogChase, kAiActNone},
+    /*kWChase3 */ {10, kWChase3s, kAiThinkDogChase, kAiActNone},
+    /*kWChase3s*/ {3, kWChase4, kAiThinkNone, kAiActNone},
+    /*kWChase4 */ {8, kWChase1, kAiThinkDogChase, kAiActNone},
+    /*kWDogJump1*/ {10, kWDogJump2, kAiThinkNone, kAiActNone},
+    /*kWDogJump2*/ {10, kWDogJump3, kAiThinkNone, kAiActBite},
+    /*kWDogJump3*/ {10, kWDogJump4, kAiThinkNone, kAiActNone},
+    /*kWDogJump4*/ {10, kWDogJump5, kAiThinkNone, kAiActNone},
+    /*kWDogJump5*/ {10, kWChase1, kAiThinkNone, kAiActNone},
+    /*kWDie1   */ {15, kWDie2, kAiThinkNone, kAiActDeathScream},
+    /*kWDie2   */ {15, kWDie3, kAiThinkNone, kAiActNone},
+    /*kWDie3   */ {15, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie4   */ {15, kWDie4, kAiThinkNone, kAiActNone},
+    /*kWDie5   */ kAiFiller,
+};
+
+// The per-class state table (ai_state indexes into it). Our EnemyType
+// kZombie IS the 1992 mutantobj (the reference engine's name for the
+// 216-241 bands; starthitpoints row verified in WS7a). Boss classes stay
+// on the guard table shape but never enter AI (ai_init skips them).
+constexpr const AiStateS* ai_table(const Actor& a) {
+    switch (a.def ? a.def->enemy : EnemyType::kGuard) {
+        case EnemyType::kOfficer:
+            return kOfficerTable;
+        case EnemyType::kSS:
+            return kSSTable;
+        case EnemyType::kZombie:  // 1992 mutantobj
+            return kMutantTable;
+        case EnemyType::kDog:
+            return kDogTable;
+        default:
+            return kGuardTable;
+    }
+}
 
 constexpr int kSpdPatrol = 512;          // SPDPATROL (WL_DEF.H)
+constexpr int kSpdDog = 1500;           // SPDDOG (WL_DEF.H)
 constexpr unsigned kIconArrows = 90;    // ICONARROWS: plane1 arrow base
 constexpr int kAmbushTile = 106;        // AMBUSHTILE
 constexpr int kAiFlAmbush = 1;
 constexpr int kAiFlFirstAttack = 2;  // FL_FIRSTATTACK: turnaround allowed once
+constexpr int kAiFlAttackMode = 4;    // FL_ATTACKMODE: in combat (slice 2)
 
 }  // namespace
 
 void Simulation::ai_init() {
     for (auto& a : level_.actors) {
-        if (!a.def || a.def->kind != ActorKind::kEnemy ||
-            a.def->enemy != EnemyType::kGuard)
-            continue;  // slice 1: guards only; other classes stay static
+        if (!a.def || a.def->kind != ActorKind::kEnemy)
+            continue;  // props/things/bosses stay static (boss AI: TODO)
+        const EnemyType cls = a.def->enemy;
+        if (cls != EnemyType::kGuard && cls != EnemyType::kOfficer &&
+            cls != EnemyType::kSS && cls != EnemyType::kDog &&
+            cls != EnemyType::kZombie)
+            continue;  // slice 2: the five regular classes only
         const int v = a.spawn_value;
-        // Band base: the hard tier (180+) demotes through the medium tier
-        // (144+) onto the base-game band (108+), per WL_GAME.C fall-through.
-        const int base = v >= 180 ? 180 : (v >= 144 ? 144 : 108);
+        // 1992 WL_GAME.C spawn dispatch: each class has a base band and a
+        // medium band (36 apart for the humans, 18 for the mutants); the
+        // hard tier (180+/252+) is inert in this port (the level parse
+        // never spawns it — the reference-engine spawn model), so the
+        // demote chains below only ever see base/medium.
+        int base;
+        switch (cls) {
+            case EnemyType::kOfficer:
+                base = v >= 152 ? 152 : 116;
+                break;
+            case EnemyType::kSS:
+                base = v >= 162 ? 162 : 126;
+                break;
+            case EnemyType::kDog:
+                base = v >= 170 ? 170 : 134;
+                break;
+            case EnemyType::kZombie:  // 1992 mutantobj
+                base = v >= 234 ? 234 : 216;
+                break;
+            default:
+                base = v >= 180 ? 180 : (v >= 144 ? 144 : 108);
+                break;
+        }
         const int d = v - base;
         a.ax = static_cast<std::int32_t>(a.x) * kTileGlobal + kTileGlobal / 2;
         a.ay = static_cast<std::int32_t>(a.y) * kTileGlobal + kTileGlobal / 2;
@@ -1484,7 +1737,13 @@ void Simulation::ai_init() {
         // a.direction is the 1992 map offset (0=E, 1=N, 2=W, 3=S);
         // the 1992 dirtype is that offset doubled (E=0, N=2, W=4, S=6).
         a.ai_dir = a.direction * 2;
-        a.ai_speed = kSpdPatrol;
+        // 1992 SpawnStand/SpawnPatrol: every class walks at SPDPATROL
+        // except the dog (SPDDOG). The stand-dog tiles (134-137/170-173)
+        // hit a 1992 SpawnStand gap (its switch has no en_dog case, so no
+        // dog is ever spawned there — the tail corrupts the previously
+        // spawned object); our interpretation: spawn a stand-state dog at
+        // SPDDOG (documented deviation).
+        a.ai_speed = cls == EnemyType::kDog ? kSpdDog : kSpdPatrol;
         a.ai_area = area_of_cell(a.x, a.y);
         if (d >= 4) {
             // 1992 SpawnPatrol: path1 plus a one-tile shift along the
@@ -1528,42 +1787,59 @@ void Simulation::update_ai() {
 
 void Simulation::ai_new_state(Actor& a, int idx) {
     a.ai_state = idx;
-    a.ai_ticcount = kAiWalker[static_cast<std::size_t>(idx)].tictime;
+    a.ai_ticcount =
+        ai_table(a)[static_cast<std::size_t>(idx)].tictime;
+}
+
+// One think pass for the actor's current state (idsrc DoActor's `think:`
+// label — runs every tick, including on the tick a new state is entered).
+void Simulation::ai_run_think(Actor& a) {
+    const AiStateS& s = ai_table(a)[static_cast<std::size_t>(a.ai_state)];
+    switch (s.think) {
+        case kAiThinkStand:
+            ai_t_stand(a);
+            break;
+        case kAiThinkPath:
+            ai_t_path(a);
+            break;
+        case kAiThinkChase:
+            ai_t_chase(a);
+            break;
+        case kAiThinkDogChase:
+            ai_t_dog_chase(a);
+            break;
+        default:
+            break;
+    }
 }
 
 // 1992 DoActor (WL_PLAY.C): ticcount 0 = think every tick; otherwise the
 // countdown runs, state actions fire at the end of each state, and the
 // think pass runs again on the tick a new state is entered.
 void Simulation::ai_do_actor(Actor& a) {
+    const AiStateS* tbl = ai_table(a);
     if (a.ai_ticcount == 0) {
-        const AiStateS& s = kAiWalker[static_cast<std::size_t>(a.ai_state)];
-        if (s.think == kAiThinkPath)
-            ai_t_path(a);
-        else if (s.think == kAiThinkChase)
-            ;  // slice 2: T_Chase / T_DogChase
-        // kAiThinkStand: T_Stand = SightPlayer, lands with slice 2
+        ai_run_think(a);
         return;
     }
     --a.ai_ticcount;
     while (a.ai_ticcount <= 0) {
-        const AiStateS& s = kAiWalker[static_cast<std::size_t>(a.ai_state)];
-        if (s.action == kAiActDeathScream) {
-            // WS7a: the kill path already schedules the scream; A_DeathScream
-            // itself adds nothing here.
-        }
+        const AiStateS& s = tbl[static_cast<std::size_t>(a.ai_state)];
+        if (s.action == kAiActShoot)
+            ai_t_shoot(a);
+        else if (s.action == kAiActBite)
+            ai_t_bite(a);
+        // kAiActDeathScream: WS7a — the kill path already schedules the
+        // scream (scream_ticks); A_DeathScream itself adds nothing here.
         a.ai_state = s.next;
-        const AiStateS& n = kAiWalker[static_cast<std::size_t>(a.ai_state)];
+        const AiStateS& n = tbl[static_cast<std::size_t>(a.ai_state)];
         if (n.tictime == 0) {
             a.ai_ticcount = 0;
             break;  // fall through to the think pass
         }
         a.ai_ticcount += n.tictime;
     }
-    const AiStateS& s = kAiWalker[static_cast<std::size_t>(a.ai_state)];
-    if (s.think == kAiThinkPath)
-        ai_t_path(a);
-    else if (s.think == kAiThinkChase)
-        ;  // slice 2
+    ai_run_think(a);
 }
 
 int Simulation::ai_door_at(int x, int y) const {
@@ -1685,8 +1961,11 @@ void Simulation::ai_move_obj(Actor& a, int move) {
 // 1992 T_Path (WL_ACT2.C): budget walk with door waits and arrow-driven
 // direction changes at each tile center.
 void Simulation::ai_t_path(Actor& a) {
+    // 1992 T_Path opens with SightPlayer: a patrol that spots the player
+    // returns here only long enough for FirstSighting to fire (the state
+    // has already moved to chase1); the walk is skipped for this tick.
     if (ai_sight_player(a))
-        return;  // slice 2 stub: false
+        return;
     if (a.ai_dir == kDirNoDir) {
         ai_select_path_dir(a);
         if (a.ai_dir == kDirNoDir)
@@ -1823,10 +2102,456 @@ void Simulation::ai_select_dodge_dir(Actor& a) {
     a.ai_dir = kDirNoDir;
 }
 
-// Slice 2 lands CheckSight/CheckLine/SightPlayer/FirstSighting; until then
-// nobody ever sees the player and patrols just walk.
-bool Simulation::ai_sight_player(Actor&) {
-    return false;
+// 1992 T_Stand (WL_ACT2.C): the stand state's only job is SightPlayer.
+void Simulation::ai_t_stand(Actor& a) { ai_sight_player(a); }
+
+// 1992 T_Chase (WL_ACT2.C): if the line to the player is clear, roll the
+// shoot chance (16/dist, 300 at point-blank) — hit it and the actor drops
+// into its shoot chain; miss and the move becomes a dodge. Movement is the
+// T_Path budget walk with SelectDodge/ChaseDir at each tile center. (The
+// 1992 victoryflag early-out is unreachable: the tick freezes on
+// level_completed().)
+void Simulation::ai_t_chase(Actor& a) {
+    bool dodge = false;
+    if (ai_check_line(a)) {  // got a shot at the player?
+        const int dx =
+            std::abs(static_cast<int>(a.ai_tx) - (px_ >> kTileShift));
+        const int dy =
+            std::abs(static_cast<int>(a.ai_ty) - (py_ >> kTileShift));
+        const int dist = dx > dy ? dx : dy;
+        int chance;
+        if (!dist || (dist == 1 && a.ai_distance < 0x4000))
+            chance = 300;
+        else
+            chance = 16 / dist;  // (tics<<4)/dist, tics = 1
+        if (rnd8() < chance) {
+            ai_new_state(a, kWShoot1);  // attack frame (class table)
+            return;
+        }
+        dodge = true;
+    }
+    if (a.ai_dir == kDirNoDir) {
+        if (dodge)
+            ai_select_dodge_dir(a);
+        else
+            ai_select_chase_dir(a);
+        if (a.ai_dir == kDirNoDir)
+            return;  // blocked in
+    }
+    int move = a.ai_speed;  // tics = 1
+    while (move) {
+        if (a.ai_distance < 0) {
+            // waiting at a door: keep operating it until fully open
+            const int dn = -a.ai_distance - 1;
+            open_door(dn);
+            if (doors_[static_cast<std::size_t>(dn)].action != 2 /*dr_open*/)
+                return;
+            a.ai_distance = kTileGlobal;
+        }
+        if (move < a.ai_distance) {
+            ai_move_obj(a, move);
+            break;
+        }
+        // arrived at the destination center: snap and re-pick the direction
+        a.ax = static_cast<std::int32_t>(a.ai_tx) * kTileGlobal +
+               kTileGlobal / 2;
+        a.ay = static_cast<std::int32_t>(a.ai_ty) * kTileGlobal +
+               kTileGlobal / 2;
+        a.x = static_cast<std::uint16_t>(a.ai_tx);
+        a.y = static_cast<std::uint16_t>(a.ai_ty);
+        move -= a.ai_distance;
+        if (dodge)
+            ai_select_dodge_dir(a);
+        else
+            ai_select_chase_dir(a);
+        if (a.ai_dir == kDirNoDir)
+            return;  // blocked in
+    }
+}
+
+// 1992 T_DogChase (WL_ACT2.C): dodge-dir walk toward the player with NO
+// line check and NO door-wait branch (a faithful quirk — a dog whose
+// TryWalk landed on a door keeps the negative distance and the budget loop
+// re-picks directions instead of waiting). Within MINACTORDIST of the
+// player on both axes (after this tick's move) it drops into the jump/bite
+// chain.
+void Simulation::ai_t_dog_chase(Actor& a) {
+    if (a.ai_dir == kDirNoDir) {
+        ai_select_dodge_dir(a);
+        if (a.ai_dir == kDirNoDir)
+            return;  // blocked in
+    }
+    int move = a.ai_speed;  // tics = 1
+    while (move) {
+        std::int32_t dx = std::abs(px_ - a.ax);
+        dx -= move;
+        if (dx <= kMinActorDist) {
+            std::int32_t dy = std::abs(py_ - a.ay);
+            dy -= move;
+            if (dy <= kMinActorDist) {
+                ai_new_state(a, kWDogJump1);
+                return;
+            }
+        }
+        if (move < a.ai_distance) {
+            ai_move_obj(a, move);
+            break;
+        }
+        // arrived at the destination center: snap and re-pick
+        a.ax = static_cast<std::int32_t>(a.ai_tx) * kTileGlobal +
+               kTileGlobal / 2;
+        a.ay = static_cast<std::int32_t>(a.ai_ty) * kTileGlobal +
+               kTileGlobal / 2;
+        a.x = static_cast<std::uint16_t>(a.ai_tx);
+        a.y = static_cast<std::uint16_t>(a.ai_ty);
+        move -= a.ai_distance;
+        ai_select_dodge_dir(a);
+        if (a.ai_dir == kDirNoDir)
+            return;  // blocked in
+    }
+}
+
+// 1992 T_Shoot (WL_ACT2.C): the shoot-state exit action. Area + line
+// gates, Chebyshev tile distance (SS shots count 2/3 of the real distance
+// — better shots), hit chance by player speed and FL_VISABLE, damage by
+// distance band, then the fire sound (hit or miss).
+void Simulation::ai_t_shoot(Actor& a) {
+    if (!areabyplayer_[static_cast<std::size_t>(a.ai_area)])
+        return;
+    if (!ai_check_line(a))
+        return;  // player is behind a wall (or a not-open-enough door)
+    const int dx =
+        std::abs(static_cast<int>(a.ai_tx) - (px_ >> kTileShift));
+    const int dy =
+        std::abs(static_cast<int>(a.ai_ty) - (py_ >> kTileShift));
+    int dist = dx > dy ? dx : dy;
+    if (a.def->enemy == EnemyType::kSS)
+        dist = dist * 2 / 3;  // ss are better shots
+    int hitchance;
+    if (thrustspeed_ >= kRunSpeed) {
+        // player is running: 160 base; visible actors get the dodge penalty
+        hitchance = a.ai_visible ? 160 - dist * 16 : 160 - dist * 8;
+    } else {
+        hitchance = a.ai_visible ? 256 - dist * 16 : 256 - dist * 8;
+    }
+    if (rnd8() < hitchance) {
+        int damage;
+        if (dist < 2)
+            damage = rnd8() >> 2;
+        else if (dist < 4)
+            damage = rnd8() >> 3;
+        else
+            damage = rnd8() >> 4;
+        take_damage(damage);
+    }
+    // fire sound (PlaySoundLocActor): SS carries the SS fire, everyone
+    // else in slice 2 the Nazi fire. (Boss classes carry their own — TODO
+    // with the boss AI.)
+    const int snd = a.def->enemy == EnemyType::kSS ? kSsFire : kNaziFire;
+    emit(Event::SfxSound, snd, a.wx(), a.wy());
+}
+
+// 1992 T_Bite (WL_ACT2.C): the dog jump2 exit action. The JAB sound always
+// plays; the bite lands within MINACTORDIST+TILEGLOBAL of the player on
+// both axes with a 180/256 roll, damage rnd>>4.
+void Simulation::ai_t_bite(Actor& a) {
+    emit(Event::SfxSound, kDogAttack, a.wx(), a.wy());  // JAB
+    std::int32_t dx = std::abs(px_ - a.ax);
+    dx -= kTileGlobal;
+    if (dx <= kMinActorDist) {
+        std::int32_t dy = std::abs(py_ - a.ay);
+        dy -= kTileGlobal;
+        if (dy <= kMinActorDist) {
+            if (rnd8() < 180) {
+                take_damage(rnd8() >> 4);
+                return;
+            }
+        }
+    }
+}
+
+// 1992 CheckSight (WL_STATE.C): area-connectivity gate, automatic sight
+// within MINSIGHT (1.5 cells on both axes — even through walls), a facing
+// gate for the four cardinals ONLY (diagonals skip it — 1992 behavior),
+// then the CheckLine trace.
+bool Simulation::ai_check_sight(const Actor& a) const {
+    if (!areabyplayer_[static_cast<std::size_t>(a.ai_area)])
+        return false;
+    const std::int32_t deltax = px_ - a.ax;
+    const std::int32_t deltay = py_ - a.ay;
+    if (deltax > -kMinSight && deltax < kMinSight && deltay > -kMinSight &&
+        deltay < kMinSight)
+        return true;  // right on top of the player
+    switch (a.ai_dir) {
+        case kDirN:
+            if (deltay > 0)
+                return false;
+            break;
+        case kDirE:
+            if (deltax < 0)
+                return false;
+            break;
+        case kDirS:
+            if (deltay < 0)
+                return false;
+            break;
+        case kDirW:
+            if (deltax > 0)
+                return false;
+            break;
+        default:
+            break;  // diagonals and nodir: no facing gate
+    }
+    return ai_check_line(a);
+}
+
+// 1992 CheckLine (WL_STATE.C): the actor->player trace at 1/256-tile
+// precision, x-major then y-major. Cell tests read plane0 the way the 1992
+// tilemap does: empty/area/ambush cells transparent, 90..101 door cells
+// open-tested, everything else (walls, the 98 pushwall) blocking.
+//
+// DOOR QUIRK (replicated exactly, do not "fix"): the 1992 test compares
+// the line's ABSOLUTE 1/256 crossing coordinate (yfrac - ystep/2) against
+// doorposition[] — a 0..0xffff per-door OPEN AMOUNT. The units never
+// matched (a coordinate vs a slide position), so a door blocks sight until
+// its open amount numerically exceeds the crossing coordinate: closed (0)
+// always blocks, fully open (0xffff) never blocks, and a partially open
+// door's threshold depends on the door's map position. That is the 1992
+// behavior; the goldens pin it.
+bool Simulation::ai_check_line(const Actor& a) const {
+    const std::int32_t x1 = a.ax >> 8;  // 1/256-tile precision
+    const std::int32_t y1 = a.ay >> 8;
+    const std::int32_t x2 = px_ >> 8;
+    const std::int32_t y2 = py_ >> 8;
+    int xt1 = x1 >> 8;
+    int yt1 = y1 >> 8;
+    int xt2 = x2 >> 8;
+    int yt2 = y2 >> 8;
+
+    // ---- x pass ----
+    const int xdist = std::abs(xt2 - xt1);
+    if (xdist > 0) {
+        int partial, xstep;
+        if (xt2 > xt1) {
+            partial = 256 - (x1 & 0xff);
+            xstep = 1;
+        } else {
+            partial = x1 & 0xff;
+            xstep = -1;
+        }
+        const std::int32_t deltafrac = std::abs(x2 - x1);
+        const std::int32_t delta = y2 - y1;
+        // xdist > 0 implies x2 != x1 (tiles differ), so deltafrac >= 1;
+        // the guard keeps the no-UB rule without changing semantics.
+        std::int32_t ltemp = deltafrac ? (delta << 8) / deltafrac : 0;
+        int ystep;
+        if (ltemp > 0x7fff)
+            ystep = 0x7fff;
+        else if (ltemp < -0x7fff)
+            ystep = -0x7fff;
+        else
+            ystep = static_cast<int>(ltemp);
+        std::int32_t yfrac = y1 + ((ystep * partial) >> 8);
+        int x = xt1 + xstep;
+        xt2 += xstep;  // 1992 pre-advance; the loop runs to it
+        do {
+            const int y = yfrac >> 8;
+            yfrac += ystep;
+            const std::uint16_t v = level_.cell0(x, y);
+            x += xstep;
+            if (v == 0 || v == kAmbushTile || v >= kAreaTile)
+                continue;  // empty / cleared ambush marker / area floor
+            if (v >= 90 && v <= 101) {
+                // door: open enough? (the 1992 unit quirk above)
+                const int dn = ai_door_at(x - xstep, y);
+                if (dn < 0)
+                    return false;
+                const std::int32_t intercept = yfrac - ystep / 2;
+                if (intercept >
+                    static_cast<std::int32_t>(doors_[static_cast<std::size_t>(dn)].position))
+                    return false;
+                continue;
+            }
+            return false;  // wall (1..89, the 98 pushwall, 102..105)
+        } while (x != xt2);
+    }
+
+    // ---- y pass ----
+    const int ydist = std::abs(yt2 - yt1);
+    if (ydist > 0) {
+        int partial, ystep;
+        if (yt2 > yt1) {
+            partial = 256 - (y1 & 0xff);
+            ystep = 1;
+        } else {
+            partial = y1 & 0xff;
+            ystep = -1;
+        }
+        const std::int32_t deltafrac = std::abs(y2 - y1);
+        const std::int32_t delta = x2 - x1;
+        std::int32_t ltemp = deltafrac ? (delta << 8) / deltafrac : 0;
+        int xstep;
+        if (ltemp > 0x7fff)
+            xstep = 0x7fff;
+        else if (ltemp < -0x7fff)
+            xstep = -0x7fff;
+        else
+            xstep = static_cast<int>(ltemp);
+        std::int32_t xfrac = x1 + ((xstep * partial) >> 8);
+        int y = yt1 + ystep;
+        yt2 += ystep;  // 1992 pre-advance; the loop runs to it
+        do {
+            const int x = xfrac >> 8;
+            xfrac += xstep;
+            const std::uint16_t v = level_.cell0(x, y);
+            y += ystep;
+            if (v == 0 || v == kAmbushTile || v >= kAreaTile)
+                continue;
+            if (v >= 90 && v <= 101) {
+                const int dn = ai_door_at(x, y - ystep);
+                if (dn < 0)
+                    return false;
+                const std::int32_t intercept = xfrac - xstep / 2;
+                if (intercept >
+                    static_cast<std::int32_t>(doors_[static_cast<std::size_t>(dn)].position))
+                    return false;
+                continue;
+            }
+            return false;  // wall
+        } while (y != yt2);
+    }
+    return true;
+}
+
+// 1992 SightPlayer (WL_STATE.C): the reaction-delay state machine. First
+// detection arms temp2 (a per-class delay with its own US_RndT draw — the
+// officer draws NOTHING); the countdown ticks down in later calls; at zero
+// FirstSighting fires and true is returned. Area gate first; ambush actors
+// need CheckSight (no madenoise bypass); everyone else hears madenoise.
+bool Simulation::ai_sight_player(Actor& a) {
+    // 1992 Quits if FL_ATTACKMODE is set — T_Stand/T_Path only run in
+    // non-combat states by table construction, so it cannot fire here.
+    if (a.ai_temp2 != 0) {
+        // count down the reaction time (tics = 1)
+        a.ai_temp2 -= 1;
+        if (a.ai_temp2 > 0)
+            return false;
+        a.ai_temp2 = 0;  // time to react
+    } else {
+        if (!areabyplayer_[static_cast<std::size_t>(a.ai_area)])
+            return false;
+        if (a.ai_flags & kAiFlAmbush) {
+            if (!ai_check_sight(a))
+                return false;
+            a.ai_flags &= ~static_cast<std::uint16_t>(kAiFlAmbush);
+        } else if (!madenoise_ && !ai_check_sight(a)) {
+            return false;
+        }
+        switch (a.def->enemy) {
+            case EnemyType::kGuard:
+                a.ai_temp2 = 1 + rnd8() / 4;
+                break;
+            case EnemyType::kOfficer:
+                a.ai_temp2 = 2;  // no random draw (1992)
+                break;
+            case EnemyType::kZombie:  // 1992 mutantobj
+                a.ai_temp2 = 1 + rnd8() / 6;
+                break;
+            case EnemyType::kSS:
+                a.ai_temp2 = 1 + rnd8() / 6;
+                break;
+            case EnemyType::kDog:
+                a.ai_temp2 = 1 + rnd8() / 8;
+                break;
+            default:
+                a.ai_temp2 = 1;  // bosses etc. (static in this port)
+                break;
+        }
+        return false;
+    }
+    ai_first_sighting(a);
+    return true;
+}
+
+// 1992 FirstSighting (WL_STATE.C): into attack mode — the class sound, the
+// chase state, the chase speed multiplier, the door-wait cancel, and
+// FL_ATTACKMODE|FL_FIRSTATTACK.
+void Simulation::ai_first_sighting(Actor& a) {
+    switch (a.def->enemy) {
+        case EnemyType::kGuard:
+            emit(Event::SfxSound, kHalt, a.wx(), a.wy());
+            ai_new_state(a, kWChase1);
+            a.ai_speed *= 3;
+            break;
+        case EnemyType::kOfficer:
+            emit(Event::SfxSound, kSpion, a.wx(), a.wy());
+            ai_new_state(a, kWChase1);
+            a.ai_speed *= 5;
+            break;
+        case EnemyType::kZombie:  // 1992 mutantobj — no sound
+            ai_new_state(a, kWChase1);
+            a.ai_speed *= 3;
+            break;
+        case EnemyType::kSS:
+            emit(Event::SfxSound, kSchutzad, a.wx(), a.wy());
+            ai_new_state(a, kWChase1);
+            a.ai_speed *= 4;
+            break;
+        case EnemyType::kDog:
+            emit(Event::SfxSound, kDogBark, a.wx(), a.wy());
+            ai_new_state(a, kWChase1);
+            a.ai_speed *= 2;
+            break;
+        default:
+            // Boss classes have their own chase states/sounds in the 1992
+            // (s_bosschase1 etc.) — TODO with the boss AI; they stay static.
+            break;
+    }
+    if (a.ai_distance < 0)
+        a.ai_distance = 0;  // ignore the door opening command
+    a.ai_flags |= static_cast<std::uint16_t>(kAiFlAttackMode |
+                                             kAiFlFirstAttack);
+}
+
+// 1992 DamageActor (idsrc WL_STATE.C): madenoise; double damage against
+// an actor not in attack mode; at 0 hit points KillActor, else FirstSighting
+// (into combat mode) and the class pain state — odd hit points -> pain,
+// even -> pain1; the 10-tic pains lead into chase1. Dogs (1 hit point)
+// have no pain row.
+void Simulation::damage_actor(Actor* a, int damage) {
+    madenoise_ = true;
+    const bool combat =
+        (a->ai_flags & static_cast<std::uint16_t>(kAiFlAttackMode)) != 0;
+    if (!combat)
+        damage <<= 1;
+    a->hitpoints -= damage;
+    if (a->hitpoints <= 0) {
+        kill_actor(a);
+        return;
+    }
+    if (!combat)
+        ai_first_sighting(*a);  // put into combat mode
+    if (a->def->enemy == EnemyType::kDog)
+        return;  // no pain states for dogs (they die at 1 hit point)
+    ai_new_state(*a, (a->hitpoints & 1) ? kWPain : kWPain1);
+}
+
+// 1992 TakeDamage (WL_AGENT.C): enemy -> player. gd_baby — our kRecruit,
+// the 4-tier 1992 difficulty collapsing to 3 in this port — quarters the
+// points; health 0 freezes the play loop (the death screen is WS8). The
+// 1992 StartDamageFlash/DrawHealth/DrawFace are render-side: our HUD
+// reads player_ state every frame.
+void Simulation::take_damage(int points) {
+    if (player_dead_)
+        return;
+    if (difficulty_ == Difficulty::kRecruit)
+        points >>= 2;
+    player_.health -= points;
+    player_.faceGatling = false;  // 1992 gotgatgun = 0
+    if (player_.health <= 0) {
+        player_.health = 0;
+        player_dead_ = true;
+    }
 }
 
 // ------------------------------------------------------------- output
