@@ -516,6 +516,49 @@ void test_game_stub_and_hooks() {
     CHECK(cs.take_config_dirty() == true);
 }
 
+void test_death_flow() {
+    // WS8 slice 1: death screen + restart (1992 ex_died -> Died()). The app
+    // flips Game -> Death when the sim reports player_dead(); confirm
+    // restarts the level, Esc quits to Title.
+    SceneState s = SceneState::from_name("game");
+    CHECK(s.scene() == Scene::Game);
+    s.notify_player_died();
+    CHECK(s.scene() == Scene::Death);
+    // notify only fires from the Game scene (Title is untouched).
+    SceneState t;
+    t.notify_player_died();
+    CHECK(t.scene() == Scene::Title);
+    // The restart request is one-shot, raised by the confirm.
+    CHECK(s.take_level_restart() == false);
+    keydown(s, "return");
+    CHECK(s.scene() == Scene::Game);
+    CHECK(s.take_level_restart() == true);
+    CHECK(s.take_level_restart() == false);  // consumed
+    // Esc quits to Title (the game-over stand-in).
+    SceneState d = SceneState::from_name("death");
+    CHECK(d.scene() == Scene::Death);
+    keydown(d, "escape");
+    CHECK(d.scene() == Scene::Title);
+    // A click also restarts.
+    SceneState d2 = SceneState::from_name("death");
+    d2.set_window(640, 400);
+    mouse_click(d2, 5, 5);
+    CHECK(d2.scene() == Scene::Game);
+    CHECK(d2.take_level_restart() == true);
+    // App-driven game-over routes to Title.
+    SceneState g = SceneState::from_name("death");
+    g.notify_game_over();
+    CHECK(g.scene() == Scene::Title);
+    // The death screen composes: heading + two prompts, all centered.
+    MenuDraw md;
+    SceneState dr = SceneState::from_name("death");
+    dr.set_window(640, 400);
+    build_menu(dr, 640, 400, md);
+    CHECK(md.count == 3);
+    check_text_runs(md);
+    check_centered(md, 640);
+}
+
 }  // namespace
 
 // ------------------------------------------------------------ registration
@@ -578,6 +621,7 @@ static Register r_opt("options_flow", test_options_flow);
 static Register r_opa("options_via_pause", test_options_via_pause);
 static Register r_omp("options_mouse", test_options_mouse);
 static Register r_stub("game_stub_and_hooks", test_game_stub_and_hooks);
+static Register r_death("death_flow", test_death_flow);
 
 // --------------------------------------------------------------------- WS7b
 // The status-bar compositor (src/render/hud.cpp): synthetic tiles for the

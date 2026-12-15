@@ -1072,6 +1072,26 @@ int main(int argc, char** argv) {
                 if (args.frames != 0 && frame_idx >= args.frames)
                     quit = true;
 
+                // WS8 slice 1: fulfill the Death scene's restart (1992 Died():
+                // decrement lives; fresh player — health/weapon/ammo/keys —
+                // on the same level, carrying the run's score). No lives left
+                // -> game over -> Title (high scores land with the score
+                // scene). Placed before in_game so the scene is final.
+                if (scene.take_level_restart()) {
+                    if (scene_sim) {
+                        scene_ctx.run = scene_sim->run();
+                        scene_ctx.run.lives -= 1;
+                    }
+                    if (scene_ctx.run.lives > -1) {
+                        scene_ctx.player = w3d::game::PlayerState{};
+                        scene_sim.reset();
+                        scene_sim_level = -1;
+                        ensure_sim();
+                    } else {
+                        scene.notify_game_over();
+                    }
+                }
+
                 const bool in_game = scene.scene() == w3d::app::Scene::Game;
                 if (in_game && !was_in_game)
                     ensure_sim();
@@ -1182,6 +1202,11 @@ int main(int argc, char** argv) {
                         // The Phase 3 pipeline, driven by the scene's sim.
                         const SimInput in = live.take();
                         scene_sim->tick(in);
+                        // WS8 slice 1: death -> death screen (1992 ex_died).
+                        // The sim froze the play loop; the app flips scenes.
+                        if (scene_sim->player_dead() &&
+                            scene.scene() == w3d::app::Scene::Game)
+                            scene.notify_player_died();
                         // WS5: consume sim events and map them to audio.
                         // WS6: Rumble events also reach the gamepad.
                         if (audio_dev)

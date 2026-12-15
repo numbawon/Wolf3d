@@ -51,6 +51,29 @@ bool SceneState::take_config_dirty() {
     return d;
 }
 
+void SceneState::notify_player_died() {
+    // 1992 ex_died: the play loop froze on death; the app flips to the death
+    // screen. Only the Game scene can die into it.
+    if (scene_ != Scene::Game)
+        return;
+    sel_ = 0;
+    hover_ = -1;
+    scene_ = Scene::Death;
+}
+
+bool SceneState::take_level_restart() {
+    const bool r = level_restart_;
+    level_restart_ = false;
+    return r;
+}
+
+void SceneState::notify_game_over() {
+    // App-driven (sim state, not menu input): no lives left after a death.
+    sel_ = 0;
+    hover_ = -1;
+    scene_ = Scene::Title;
+}
+
 void SceneState::open_options_from(Scene from) {
     opt_return_ = from;
     opt_tab_ = 0;
@@ -350,6 +373,24 @@ void SceneState::on_input(const InputEvent& ev) {
                 }
             }
             break;
+
+        case Scene::Death:
+            // WS8 slice 1: death screen. Confirm (Enter / click / gamepad A)
+            // restarts the level (1992 Died() -> restart while lives remain);
+            // Esc (gamepad B/Start) quits to Title — the game-over path (high
+            // scores land with the score scene, WS8 slice 3).
+            if (ev.kind == InputEvent::KeyDown) {
+                if (same(ev.key, "return")) {
+                    level_restart_ = true;
+                    scene_ = Scene::Game;
+                } else if (same(ev.key, "escape")) {
+                    scene_ = Scene::Title;
+                }
+            } else if (ev.kind == InputEvent::MouseClick) {
+                level_restart_ = true;
+                scene_ = Scene::Game;
+            }
+            break;
     }
 }
 
@@ -367,6 +408,9 @@ SceneState SceneState::from_name(const std::string& name) {
         s.level_ = kEpisodes[0].first_level;
     } else if (name == "pause") {
         s.scene_ = Scene::Pause;
+    } else if (name == "death") {
+        // WS8 slice 1: death-screen menu-shot evidence.
+        s.scene_ = Scene::Death;
     } else if (name.rfind("options", 0) == 0) {
         // Harness hook: "options" or "options:<tab 0-3>" (menu-shot
         // evidence per tab).

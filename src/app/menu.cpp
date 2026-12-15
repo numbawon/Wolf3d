@@ -365,6 +365,20 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                      0u);
         break;
     }
+    case Scene::Death: {
+        // WS8 slice 1: death screen. 1992's Died() is a rotate-to-face-the-
+        // killer + fade-to-red animation that auto-restarts while lives
+        // remain (game-over -> high scores when they run out); this text
+        // screen + prompt is the port's interactive stand-in. The animation,
+        // red palette, and lives/game-over are fidelity follow-ups.
+        add_centered(out, w, static_cast<float>(h / 2 - 56), 3.0f,
+                     "YOU DIED", kMenuAccent);
+        add_centered(out, w, static_cast<float>(h / 2 + 8), 1.0f,
+                     "PRESS ENTER TO RESTART", 0u);
+        add_centered(out, w, static_cast<float>(h / 2 + 44), 1.0f,
+                     "ESC = QUIT TO TITLE", 0u);
+        break;
+    }
     case Scene::Game:
         // No 2D elements: the app renders the 3D frame.
         break;

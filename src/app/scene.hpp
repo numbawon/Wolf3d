@@ -29,7 +29,7 @@
 
 namespace w3d::app {
 
-enum class Scene { Title, NewGame, LevelIntro, Game, Pause, Options };
+enum class Scene { Title, NewGame, LevelIntro, Game, Pause, Options, Death };
 
 // One discrete input event.
 struct InputEvent {
@@ -71,6 +71,18 @@ class SceneState {
     void set_config(const Config& c) { cfg_ = c; }
     // True once after every user value change; reading it clears the flag.
     [[nodiscard]] bool take_config_dirty();
+    // WS8 slice 1: death screen. The app calls notify_player_died() when the
+    // Game-scene sim reports player_dead(); the Death scene then offers
+    // restart (confirm -> Game plus a level-restart request the app fulfills
+    // by reloading the level with a fresh player) or quit to Title (Esc).
+    // Mirrors 1992 ex_died -> Died() -> restart-with-lives / game-over.
+    void notify_player_died();
+    // True once after the Death scene's restart is confirmed; reading clears.
+    [[nodiscard]] bool take_level_restart();
+    // App-driven game-over (the sim reports no lives left after a death):
+    // 1992 goes to high scores/menu; slice 1 routes to Title. Not an input
+    // transition, so the app calls it directly.
+    void notify_game_over();
     // Options screen state (tab 0=Video 1=Audio 2=Controls 3=Gameplay).
     [[nodiscard]] int opt_tab() const { return opt_tab_; }
     [[nodiscard]] int opt_sel() const { return opt_sel_; }
@@ -108,6 +120,7 @@ class SceneState {
     int episode_ = 0;   // confirmed episode
     int level_ = 0;     // level for LevelIntro / Game
     bool quit_ = false;
+    bool level_restart_ = false;  // WS8: Death scene restart confirmed
     int win_w_ = 640, win_h_ = 400;
 
     // WS4 settings state.
