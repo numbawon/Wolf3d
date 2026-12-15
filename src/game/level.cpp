@@ -75,6 +75,7 @@ Level Level::from_map(const w3d::Map& m) {
                     a.y = y;
                     a.def = &d;
                     a.direction = actor_direction(m1);
+                    a.spawn_value = m1;  // 1992 band decode (stand/patrol)
                     a.alive = true;
                     a.sprite = d.sprite;
                     lv.actors.push_back(a);

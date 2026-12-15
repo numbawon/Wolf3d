@@ -323,6 +323,22 @@ private:
     // 1992 door model (id_WL_ACT1.C): MoveDoors per tick + the
     // open/close/operate state machine and area connectivity.
     void move_doors();
+    // 1992 enemy AI (WS7b): walker state machine (id_WL_ACT2.C tables +
+    // WL_STATE.C movement/sight). Slice 1 = spawn dispatch + path walking;
+    // sight/chase/combat land with the next increment (stubs marked).
+    void ai_init();
+    void update_ai();
+    void ai_do_actor(Actor& a);
+    void ai_new_state(Actor& a, int idx);
+    bool ai_try_walk(Actor& a, int& door_idx);
+    void ai_select_path_dir(Actor& a);
+    void ai_select_chase_dir(Actor& a);
+    void ai_select_dodge_dir(Actor& a);
+    void ai_move_obj(Actor& a, int move);
+    void ai_t_path(Actor& a);
+    bool ai_sight_player(Actor& a);
+    [[nodiscard]] int ai_door_at(int x, int y) const;
+    [[nodiscard]] const Actor* ai_actor_at(int x, int y) const;
     void open_door(int i);
     void close_door(int i);
     void operate_door(int i);

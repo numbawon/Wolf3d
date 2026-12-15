@@ -434,6 +434,99 @@ static void test_door_model_1992() {
     CHECK(sim3.level().is_blocking(10, 12));
 }
 
+// 1992 enemy AI slice 1 (WS7b): spawn dispatch (stand vs patrol bands),
+// the walker state machine timing, arrow-driven path walking, the door
+// wait, and the blocked-nodir stop. Sight/chase/combat are slice 2.
+static void test_ai_guard_patrol_1992() {
+    g_current = "ai_guard_patrol_1992";
+    // Patrol band (112 = guard patrol, facing E in the 1992 offset order):
+    // path1 + a one-tile shift; arrows east along the corridor.
+    {
+        auto m = make_map();
+        open_rect(m, 4, 12, 9, 12);
+        put_start(m, 4, 12);
+        put(m, 5, 12, 112);
+        put(m, 6, 12, 90 + 0);  // arrow E
+        put(m, 7, 12, 90 + 0);
+        put(m, 8, 12, 90 + 0);
+        Simulation sim(Level::from_map(m));
+        const Actor* g = nullptr;
+        for (const auto& a : sim.level().actors)
+            if (a.spawn_value == 112)
+                g = &a;
+        CHECK_EQ(g->spawn_value, 112);
+        CHECK_EQ(g->ai_state, 1);            // kWPath1
+        CHECK_EQ(g->ai_ticcount, 20);
+        CHECK_EQ(g->ai_tx, 6);               // patrol shift one tile east
+        CHECK_EQ(g->ai_dir, 0);              // kDirE
+        CHECK_EQ(g->ai_speed, 512);          // SPDPATROL
+        CHECK_EQ(g->ai_distance, 65536);     // TILEGLOBAL
+        // 40 ticks = 35 think ticks (20 path1 + 5 rest + 15 path2),
+        // 512 units each: exact 16.16 position golden.
+        tick_n(sim, 40);
+        CHECK_EQ(g->ax, 5 * 65536 + 32768 + 35 * 512);
+        CHECK_EQ(g->ay, 12 * 65536 + 32768);
+    }
+    // Stand band (108): stand state, no movement (T_Stand stub until slice 2).
+    {
+        auto m = make_map();
+        open_rect(m, 4, 12, 9, 12);
+        put_start(m, 4, 12);
+        put(m, 6, 12, 108);
+        Simulation sim(Level::from_map(m));
+        const Actor* g = nullptr;
+        for (const auto& a : sim.level().actors)
+            if (a.spawn_value == 108)
+                g = &a;
+        CHECK_EQ(g->ai_state, 0);  // kWStand
+        tick_n(sim, 200);
+        CHECK_EQ(g->x, 6);
+        CHECK_EQ(g->ax, 6 * 65536 + 32768);
+    }
+    // Door wait: the path runs into a closed door, opens it, waits for
+    // dr_open, then walks through.
+    {
+        auto m = make_map();
+        open_rect(m, 4, 12, 9, 12);
+        put_start(m, 4, 12);
+        put(m, 5, 12, 112);
+        put0(m, 8, 12, 90);  // door in the path (plane0 door band)
+        put(m, 6, 12, 90);
+        put(m, 7, 12, 90);
+        Simulation sim(Level::from_map(m));
+        const Actor* g = nullptr;
+        for (const auto& a : sim.level().actors)
+            if (a.spawn_value == 112)
+                g = &a;
+        bool saw_wait = false;
+        for (int i = 0; i < 500 && g->x < 8; ++i) {
+            sim.tick({});
+            if (g->ai_distance < 0)
+                saw_wait = true;
+        }
+        CHECK(saw_wait);                      // door blocked the path
+        CHECK_EQ(sim.doors()[0].action, 2);   // door fully open
+        CHECK(g->x >= 8);                     // and the guard walked through
+    }
+    // Blocked: no arrows past the corridor end -> nodir, guard stops.
+    {
+        auto m = make_map();
+        open_rect(m, 4, 12, 9, 12);
+        put_start(m, 4, 12);
+        put(m, 5, 12, 112);
+        Simulation sim(Level::from_map(m));
+        const Actor* g = nullptr;
+        for (const auto& a : sim.level().actors)
+            if (a.spawn_value == 112)
+                g = &a;
+        tick_n(sim, 600);
+        CHECK_EQ(g->x, 9);   // walked to the dead end (wall at 10)
+        CHECK_EQ(g->ai_dir, 8);  // nodir
+    }
+}
+
+static Register r_ai1992("ai_guard_patrol_1992", test_ai_guard_patrol_1992);
+
 static void test_locked_door() {
     g_current = "locked_door";
     auto m = make_map();
@@ -651,12 +744,14 @@ static void test_shoot_kills() {
         CHECK_EQ(drop->bonus, Bonus::kClip2);
     }
     // The death scream (A_DeathScream) is the die1 state's EXIT action:
-    // 15 ticks after the kill (tick 52), sound 76 = the guard table
+    // 14 ticks after the kill (tick 51) on the pinned PlayLoop order —
+    // update_actors runs after the player, so the countdown decrements on
+    // the kill tick itself — sound 76 = the guard table
     // {29,22,25,73,74,76,77,78}[rnd%8] on this seed, at the guard's cell.
-    tick_n(sim, 14, fire);  // tick 51: one tick before the scream
+    tick_n(sim, 13, fire);  // tick 50: one tick before the scream
     int scream = -1;
     double sx = 0, sy = 0;
-    sim.tick(fire);  // tick 52: the die1 exit action fires
+    sim.tick(fire);  // tick 51: the die1 exit action fires
     for (const auto& e : sim.events())
         if (e.type == Simulation::Event::SfxSound) {
             scream = e.sfxIndex;
@@ -669,10 +764,10 @@ static void test_shoot_kills() {
     CHECK_EQ(guard->scream_ticks, -1);  // already screamed
     // Death animation and the weapon cycle: the 2nd attack is ready at
     // 49, the 3rd re-fires at 50 (period 25) with its GunAttack on 62.
-    tick_n(sim, 7, fire);  // tick 59: death frame 2, 3rd attack frame 2
+    tick_n(sim, 7, fire);  // tick 58: death frame 2, 3rd attack frame 2
     CHECK_EQ(guard->sprite, 92);
     CHECK_EQ(sim.weaponframe(), 2);
-    tick_n(sim, 3, fire);  // tick 62: 3rd GunAttack (ammo 5), frame 3
+    tick_n(sim, 4, fire);  // tick 62: 3rd GunAttack (ammo 5), frame 3
     CHECK_EQ(sim.player().ammo, kStartAmmo - 3);
     tick_n(sim, 5, fire);  // tick 67: death frame 3
     CHECK_EQ(guard->sprite, 93);

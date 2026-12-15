@@ -1047,6 +1047,22 @@ Rebind UI (Controls section of options, full-res modern):
        matrix (guard sight/chase/door-open/shoot; dog bite) verified by
        eye on PNG conversions, all 7 suites green, README + skill
        updated in the same commits as any flag/keymap change.
+   - WS7b AI SLICE 1 DONE (2026-12-15): guards only — spawn dispatch
+     (stand vs patrol bands per WL_GAME.C fall-through; patrol = path1 +
+     one-tile shift), the 1992 DoActor state machine (WL_PLAY.C), the
+     walker state table (WL_ACT2.C: 20/15-tic path states + 5-tic rests,
+     pains, shoot, chase, die), TryWalk/SelectPathDir/SelectChaseDir/
+     SelectDodgeDir/MoveObj (WL_STATE.C), T_Path with door waits. Tick
+     order pinned: move_doors, player, AI, Things (PlayLoop: the player is
+     DoActor object 0). Sight (CheckSight/CheckLine/SightPlayer/
+     FirstSighting), chase, combat and the dog/officer/SS/mutant tables
+     land with slice 2 (ai_sight_player is a stub). Deviation 5: TryWalk
+     commits the destination cell only on success (the 1992 code leaves
+     tilex/tiley mutated on failure). Goldens: test_sim.cpp
+     ai_guard_patrol_1992 (exact 16.16 position after 40 ticks, stand
+     stillness, door wait + walk-through, blocked nodir stop); the scream
+     golden in shoot_kills moved one tick earlier (the pinned order
+     decrements the scream countdown on the kill tick).
    - WS7b DOOR MODEL DONE (2026-12-14): the sim Door state machine is
      ported from id_WL_ACT1.C: dr_closed/opening/open/closing with
      doorposition 0..0xffff sliding 1024/tic (64 ticks each way),

@@ -210,6 +210,7 @@ Simulation::Simulation(Level level, const SimContext& ctx)
     player_area_ = area_of_cell(px_ >> kTileShift, py_ >> kTileShift);
     areabyplayer_.fill(false);
     areabyplayer_[player_area_] = true;
+    ai_init();  // 1992 spawn dispatch: stand/patrol bands + state machine
     for (std::uint16_t y = 0; y < w3d::kMapSide; ++y)
         for (std::uint16_t x = 0; x < w3d::kMapSide; ++x) {
             const auto idx = static_cast<std::size_t>(y) * w3d::kMapSide + x;
@@ -1324,7 +1325,6 @@ void Simulation::tick(const SimInput& in) {
     ++tick_count_;
 
     move_doors();  // 1992 PlayLoop: MoveDoors precedes the DoActor list
-    update_actors();
     update_wall_timers();
     update_face();  // T_Player and T_Attack both start with UpdateFace
 
@@ -1341,6 +1341,492 @@ void Simulation::tick(const SimInput& in) {
             start_attack();
         control_movement(in);
     }
+    // 1992 PlayLoop order: the player is DoActor object 0, so the enemy
+    // state machine runs after the player and before the Things' anim
+    // pass (update_actors moved down to here).
+    update_ai();
+    update_actors();
+}
+
+// ------------------------------------------------------------- AI (1992)
+// WS7b slice 1: the enemy state machine + tile-world movement, ported from
+// the 1992 release source: WL_STATE.C (NewState/TryWalk/SelectPathDir/
+// SelectChaseDir/SelectDodgeDir/MoveObj), WL_PLAY.C (DoActor) and WL_ACT2.C
+// (walker state tables, SpawnStand/SpawnPatrol). Sight (CheckSight/
+// CheckLine/SightPlayer/FirstSighting), chase and combat land with the next
+// increment: ai_sight_player and the stand/chase thinks are stubs until then.
+
+namespace {
+
+// dirtype order (idsrc WL_DEF.H) — NOT N/E/S/W order.
+enum AiDir {
+    kDirE = 0,
+    kDirNE,
+    kDirN,
+    kDirNW,
+    kDirW,
+    kDirSW,
+    kDirS,
+    kDirSE,
+    kDirNoDir = 8
+};
+
+constexpr int kOpposite[9] = {kDirW, kDirSW, kDirS, kDirSE, kDirE, kDirNE,
+                              kDirN, kDirNW, kDirNoDir};
+
+// diagonal[a][b]: the diagonal between two cardinal directions
+// (idsrc WL_STATE.C).
+constexpr int kDiagonal[9][9] = {
+    {kDirNoDir, kDirNoDir, kDirNE, kDirNoDir, kDirNoDir, kDirNoDir, kDirSE,
+     kDirNoDir, kDirNoDir},
+    {kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir,
+     kDirNoDir, kDirNoDir, kDirNoDir},
+    {kDirNE, kDirNoDir, kDirNoDir, kDirNoDir, kDirNW, kDirNoDir, kDirNoDir,
+     kDirNoDir, kDirNoDir},
+    {kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir,
+     kDirNoDir, kDirNoDir, kDirNoDir},
+    {kDirNoDir, kDirNoDir, kDirNW, kDirNoDir, kDirNoDir, kDirNoDir, kDirSW,
+     kDirNoDir, kDirNoDir},
+    {kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir,
+     kDirNoDir, kDirNoDir, kDirNoDir},
+    {kDirSE, kDirNoDir, kDirNoDir, kDirNoDir, kDirSW, kDirNoDir, kDirNoDir,
+     kDirNoDir, kDirNoDir},
+    {kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir,
+     kDirNoDir, kDirNoDir, kDirNoDir},
+    {kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir,
+     kDirNoDir, kDirNoDir, kDirNoDir}};
+
+enum AiThink { kAiThinkNone = 0, kAiThinkStand, kAiThinkPath, kAiThinkChase };
+enum AiAction { kAiActNone = 0, kAiActShoot, kAiActDeathScream };
+
+struct AiStateS {
+    int tictime;
+    int next;
+    unsigned char think;
+    unsigned char action;
+};
+
+// Walker state table: guard/officer/SS/mutant share this shape (idsrc
+// WL_ACT2.C s_grd*/s_ofc*/s_ss*/s_mut* rows: 20/15-tic path states with
+// 5-tic rests, 10-tic pains, 20-tic shoot states, 10/8-tic chase states
+// with 3-tic rests, 15-tic die states).
+enum AiWalk {
+    kWStand = 0,
+    kWPath1,
+    kWPath1s,
+    kWPath2,
+    kWPath3,
+    kWPath3s,
+    kWPath4,
+    kWPain,
+    kWPain1,
+    kWShoot1,
+    kWShoot2,
+    kWShoot3,
+    kWChase1,
+    kWChase1s,
+    kWChase2,
+    kWChase3,
+    kWChase3s,
+    kWChase4,
+    kWDie1,
+    kWDie2,
+    kWDie3,
+    kWDie4
+};
+
+constexpr AiStateS kAiWalker[] = {
+    {0, kWStand, kAiThinkStand, kAiActNone},
+    {20, kWPath1s, kAiThinkPath, kAiActNone},
+    {5, kWPath2, kAiThinkNone, kAiActNone},
+    {15, kWPath3, kAiThinkPath, kAiActNone},
+    {20, kWPath3s, kAiThinkPath, kAiActNone},
+    {5, kWPath4, kAiThinkNone, kAiActNone},
+    {15, kWPath1, kAiThinkPath, kAiActNone},
+    {10, kWChase1, kAiThinkNone, kAiActNone},
+    {10, kWChase1, kAiThinkNone, kAiActNone},
+    {20, kWShoot2, kAiThinkNone, kAiActNone},
+    {20, kWShoot3, kAiThinkNone, kAiActShoot},
+    {20, kWChase1, kAiThinkNone, kAiActNone},
+    {10, kWChase1s, kAiThinkChase, kAiActNone},
+    {3, kWChase2, kAiThinkNone, kAiActNone},
+    {8, kWChase3, kAiThinkChase, kAiActNone},
+    {10, kWChase3s, kAiThinkChase, kAiActNone},
+    {3, kWChase4, kAiThinkNone, kAiActNone},
+    {8, kWChase1, kAiThinkChase, kAiActNone},
+    {15, kWDie2, kAiThinkNone, kAiActDeathScream},
+    {15, kWDie3, kAiThinkNone, kAiActNone},
+    {15, kWDie4, kAiThinkNone, kAiActNone},
+    {0, kWDie4, kAiThinkNone, kAiActNone}};
+
+constexpr int kSpdPatrol = 512;          // SPDPATROL (WL_DEF.H)
+constexpr unsigned kIconArrows = 90;    // ICONARROWS: plane1 arrow base
+constexpr int kAmbushTile = 106;        // AMBUSHTILE
+constexpr int kAiFlAmbush = 1;
+constexpr int kAiFlFirstAttack = 2;  // FL_FIRSTATTACK: turnaround allowed once
+
+}  // namespace
+
+void Simulation::ai_init() {
+    for (auto& a : level_.actors) {
+        if (!a.def || a.def->kind != ActorKind::kEnemy ||
+            a.def->enemy != EnemyType::kGuard)
+            continue;  // slice 1: guards only; other classes stay static
+        const int v = a.spawn_value;
+        // Band base: the hard tier (180+) demotes through the medium tier
+        // (144+) onto the base-game band (108+), per WL_GAME.C fall-through.
+        const int base = v >= 180 ? 180 : (v >= 144 ? 144 : 108);
+        const int d = v - base;
+        a.ax = static_cast<std::int32_t>(a.x) * kTileGlobal + kTileGlobal / 2;
+        a.ay = static_cast<std::int32_t>(a.y) * kTileGlobal + kTileGlobal / 2;
+        a.ai_tx = a.x;
+        a.ai_ty = a.y;
+        // a.direction is the 1992 map offset (0=E, 1=N, 2=W, 3=S);
+        // the 1992 dirtype is that offset doubled (E=0, N=2, W=4, S=6).
+        a.ai_dir = a.direction * 2;
+        a.ai_speed = kSpdPatrol;
+        a.ai_area = area_of_cell(a.x, a.y);
+        if (d >= 4) {
+            // 1992 SpawnPatrol: path1 plus a one-tile shift along the
+            // facing direction (the spawn cell is freed for others).
+            ai_new_state(a, kWPath1);
+            switch (a.direction) {
+                case 0: ++a.ai_tx; break;
+                case 1: --a.ai_ty; break;
+                case 2: --a.ai_tx; break;
+                default: ++a.ai_ty; break;
+            }
+        } else {
+            ai_new_state(a, kWStand);
+            if (level_.cell0(a.x, a.y) == kAmbushTile) {
+                // AMBUSHTILE: take a neighbor's area marker (1992 order:
+                // east, north, south, west; the last marker wins).
+                const int ox[4] = {1, 0, 0, -1};
+                const int oy[4] = {0, -1, 1, 0};
+                for (int i = 0; i < 4; ++i) {
+                    const std::uint16_t nv = level_.cell0(a.x + ox[i], a.y + oy[i]);
+                    if (nv >= kAreaTile && nv - kAreaTile < kNumAreas)
+                        a.ai_area = nv - kAreaTile;
+                }
+                a.ai_flags |= kAiFlAmbush;
+            }
+        }
+        a.ai_distance = kTileGlobal;
+    }
+}
+
+void Simulation::update_ai() {
+    for (auto& a : level_.actors) {
+        if (a.removed || !a.alive || a.ai_state < 0)
+            continue;
+        ai_do_actor(a);
+        // keep the legacy cell fields in sync with the 16.16 position
+        a.x = static_cast<std::uint16_t>(a.ax >> kTileShift);
+        a.y = static_cast<std::uint16_t>(a.ay >> kTileShift);
+    }
+}
+
+void Simulation::ai_new_state(Actor& a, int idx) {
+    a.ai_state = idx;
+    a.ai_ticcount = kAiWalker[static_cast<std::size_t>(idx)].tictime;
+}
+
+// 1992 DoActor (WL_PLAY.C): ticcount 0 = think every tick; otherwise the
+// countdown runs, state actions fire at the end of each state, and the
+// think pass runs again on the tick a new state is entered.
+void Simulation::ai_do_actor(Actor& a) {
+    if (a.ai_ticcount == 0) {
+        const AiStateS& s = kAiWalker[static_cast<std::size_t>(a.ai_state)];
+        if (s.think == kAiThinkPath)
+            ai_t_path(a);
+        else if (s.think == kAiThinkChase)
+            ;  // slice 2: T_Chase / T_DogChase
+        // kAiThinkStand: T_Stand = SightPlayer, lands with slice 2
+        return;
+    }
+    --a.ai_ticcount;
+    while (a.ai_ticcount <= 0) {
+        const AiStateS& s = kAiWalker[static_cast<std::size_t>(a.ai_state)];
+        if (s.action == kAiActDeathScream) {
+            // WS7a: the kill path already schedules the scream; A_DeathScream
+            // itself adds nothing here.
+        }
+        a.ai_state = s.next;
+        const AiStateS& n = kAiWalker[static_cast<std::size_t>(a.ai_state)];
+        if (n.tictime == 0) {
+            a.ai_ticcount = 0;
+            break;  // fall through to the think pass
+        }
+        a.ai_ticcount += n.tictime;
+    }
+    const AiStateS& s = kAiWalker[static_cast<std::size_t>(a.ai_state)];
+    if (s.think == kAiThinkPath)
+        ai_t_path(a);
+    else if (s.think == kAiThinkChase)
+        ;  // slice 2
+}
+
+int Simulation::ai_door_at(int x, int y) const {
+    for (std::size_t i = 0; i < doors_.size(); ++i)
+        if (doors_[i].x == x && doors_[i].y == y)
+            return static_cast<int>(i);
+    return -1;
+}
+
+// Shootable actors block tile movement (the 1992 actorat grid only rejects
+// FL_SHOOTABLE objects; props and collectibles are walk-through).
+const Actor* Simulation::ai_actor_at(int x, int y) const {
+    for (const auto& a : level_.actors) {
+        if (a.removed || a.x != x || a.y != y)
+            continue;
+        if (a.def && a.def->killable && a.alive)
+            return &a;
+    }
+    return nullptr;
+}
+
+// 1992 TryWalk (WL_STATE.C): move one tile in ai_dir; walls reject, doors
+// open (and report -doornum-1 as the distance), shootable actors reject.
+// Deviation 5: the destination cell is committed only on success — the 1992
+// code leaves tilex/tiley mutated on failure.
+bool Simulation::ai_try_walk(Actor& a, int& door_idx) {
+    door_idx = -1;
+    int dx = 0, dy = 0;
+    switch (a.ai_dir) {
+        case kDirE: dx = 1; break;
+        case kDirNE: dx = 1; dy = -1; break;
+        case kDirN: dy = -1; break;
+        case kDirNW: dx = -1; dy = -1; break;
+        case kDirW: dx = -1; break;
+        case kDirSW: dx = -1; dy = 1; break;
+        case kDirS: dy = 1; break;
+        case kDirSE: dx = 1; dy = 1; break;
+        default: return false;
+    }
+    const int tx = a.ai_tx + dx, ty = a.ai_ty + dy;
+    if (tx < 0 || ty < 0 || tx >= w3d::kMapSide || ty >= w3d::kMapSide)
+        return false;
+    const auto idx = static_cast<std::size_t>(ty) * w3d::kMapSide + tx;
+    const bool diagonal = dx != 0 && dy != 0;
+    if (diagonal) {
+        // CHECKDIAG x3: walls AND doors reject diagonals
+        const int ox[3] = {dx, dx, 0};
+        const int oy[3] = {0, dy, dy};
+        for (int i = 0; i < 3; ++i) {
+            const auto j = static_cast<std::size_t>(ty + oy[i]) * w3d::kMapSide +
+                           (tx + ox[i]);
+            if (level_.blocking[j] || ai_door_at(tx + ox[i], ty + oy[i]) >= 0)
+                return false;
+            if (ai_actor_at(tx + ox[i], ty + oy[i]))
+                return false;
+        }
+    } else {
+        if (level_.blocking[idx] && !door_cell_[idx])
+            return false;  // wall
+        if (ai_door_at(tx, ty) < 0 && ai_actor_at(tx, ty))
+            return false;  // shootable actor
+    }
+    a.ai_tx = static_cast<std::int16_t>(tx);
+    a.ai_ty = static_cast<std::int16_t>(ty);
+    const int dn = ai_door_at(tx, ty);
+    if (dn >= 0 && !diagonal) {
+        open_door(dn);
+        a.ai_distance = -dn - 1;
+        return true;
+    }
+    a.ai_area = area_of_cell(tx, ty);
+    a.ai_distance = kTileGlobal;
+    return true;
+}
+
+void Simulation::ai_select_path_dir(Actor& a) {
+    // The SECOND map plane holds the patrol arrows (ICONARROWS base).
+    const unsigned spot = level_.cell1(a.ai_tx, a.ai_ty) - kIconArrows;
+    if (spot < 8)
+        a.ai_dir = static_cast<int>(spot);
+    a.ai_distance = kTileGlobal;
+    int dn = -1;
+    if (!ai_try_walk(a, dn))
+        a.ai_dir = kDirNoDir;
+}
+
+// 1992 MoveObj (WL_STATE.C): advance along ai_dir; back out of the player's
+// MINACTORDIST box when the actor's area is connected (distance not spent).
+void Simulation::ai_move_obj(Actor& a, int move) {
+    int dx = 0, dy = 0;
+    switch (a.ai_dir) {
+        case kDirE: dx = 1; break;
+        case kDirNE: dx = 1; dy = -1; break;
+        case kDirN: dy = -1; break;
+        case kDirNW: dx = -1; dy = -1; break;
+        case kDirW: dx = -1; break;
+        case kDirSW: dx = -1; dy = 1; break;
+        case kDirS: dy = 1; break;
+        case kDirSE: dx = 1; dy = 1; break;
+        default: return;
+    }
+    a.ax += dx * move;
+    a.ay += dy * move;
+    if (areabyplayer_[static_cast<std::size_t>(a.ai_area)]) {
+        const std::int32_t ddx = a.ax - px_;
+        const std::int32_t ddy = a.ay - py_;
+        if (ddx < -kMinActorDist || ddx > kMinActorDist ||
+            ddy < -kMinActorDist || ddy > kMinActorDist) {
+            a.ai_distance -= move;
+            return;
+        }
+        a.ax -= dx * move;  // back up; the distance stays
+        a.ay -= dy * move;
+        return;
+    }
+    a.ai_distance -= move;
+}
+
+// 1992 T_Path (WL_ACT2.C): budget walk with door waits and arrow-driven
+// direction changes at each tile center.
+void Simulation::ai_t_path(Actor& a) {
+    if (ai_sight_player(a))
+        return;  // slice 2 stub: false
+    if (a.ai_dir == kDirNoDir) {
+        ai_select_path_dir(a);
+        if (a.ai_dir == kDirNoDir)
+            return;  // all movement blocked
+    }
+    int move = a.ai_speed;  // tics = 1 per tick
+    while (move) {
+        if (a.ai_distance < 0) {
+            // waiting at a door: keep operating it until fully open
+            const int dn = -a.ai_distance - 1;
+            open_door(dn);
+            if (doors_[static_cast<std::size_t>(dn)].action != 2 /*dr_open*/)
+                return;
+            a.ai_distance = kTileGlobal;
+        }
+        if (move < a.ai_distance) {
+            ai_move_obj(a, move);
+            break;
+        }
+        // arrived at the destination center: snap and re-pick the direction
+        a.ax = static_cast<std::int32_t>(a.ai_tx) * kTileGlobal + kTileGlobal / 2;
+        a.ay = static_cast<std::int32_t>(a.ai_ty) * kTileGlobal + kTileGlobal / 2;
+        a.x = static_cast<std::uint16_t>(a.ai_tx);
+        a.y = static_cast<std::uint16_t>(a.ai_ty);
+        move -= a.ai_distance;
+        ai_select_path_dir(a);
+        if (a.ai_dir == kDirNoDir)
+            return;
+    }
+}
+
+// 1992 SelectChaseDir (WL_STATE.C): toward the player, major axis first,
+// no turnaround on the first two tries, then old dir, then a random sweep.
+void Simulation::ai_select_chase_dir(Actor& a) {
+    const int olddir = a.ai_dir;
+    const int turnaround = kOpposite[olddir];
+    const int deltax = (px_ >> kTileShift) - a.ai_tx;
+    const int deltay = (py_ >> kTileShift) - a.ai_ty;
+    int d[3] = {kDirNoDir, kDirNoDir, kDirNoDir};
+    if (deltax > 0)
+        d[1] = kDirE;
+    else if (deltax < 0)
+        d[1] = kDirW;
+    if (deltay > 0)
+        d[2] = kDirS;
+    else if (deltay < 0)
+        d[2] = kDirN;
+    if (std::abs(deltay) > std::abs(deltax))
+        std::swap(d[1], d[2]);
+    if (d[1] == turnaround)
+        d[1] = kDirNoDir;
+    if (d[2] == turnaround)
+        d[2] = kDirNoDir;
+    int dn = -1;
+    if (d[1] != kDirNoDir) {
+        a.ai_dir = d[1];
+        if (ai_try_walk(a, dn))
+            return;
+    }
+    if (d[2] != kDirNoDir) {
+        a.ai_dir = d[2];
+        if (ai_try_walk(a, dn))
+            return;
+    }
+    if (olddir != kDirNoDir) {
+        a.ai_dir = olddir;
+        if (ai_try_walk(a, dn))
+            return;
+    }
+    if (rnd8() > 128) {
+        for (int t = kDirN; t <= kDirW; ++t) {
+            if (t == turnaround)
+                continue;
+            a.ai_dir = t;
+            if (ai_try_walk(a, dn))
+                return;
+        }
+    } else {
+        for (int t = kDirW; t >= kDirN; --t) {
+            if (t == turnaround)
+                continue;
+            a.ai_dir = t;
+            if (ai_try_walk(a, dn))
+                return;
+        }
+    }
+    if (turnaround != kDirNoDir) {
+        a.ai_dir = turnaround;
+        if (ai_try_walk(a, dn))
+            return;
+    }
+    a.ai_dir = kDirNoDir;
+}
+
+// 1992 SelectDodgeDir (WL_STATE.C): 5 candidate dirs (cardinals + the
+// diagonal toward the player), randomized; turnaround only as last resort.
+void Simulation::ai_select_dodge_dir(Actor& a) {
+    int turnaround;
+    if (a.ai_flags & kAiFlFirstAttack) {
+        turnaround = kDirNoDir;
+        a.ai_flags &= ~static_cast<std::uint16_t>(kAiFlFirstAttack);
+    } else {
+        turnaround = kOpposite[a.ai_dir];
+    }
+    const int deltax = (px_ >> kTileShift) - a.ai_tx;
+    const int deltay = (py_ >> kTileShift) - a.ai_ty;
+    int dirtry[5] = {kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir, kDirNoDir};
+    dirtry[1] = deltax > 0 ? kDirE : kDirW;
+    dirtry[3] = deltax > 0 ? kDirW : kDirE;
+    dirtry[2] = deltay > 0 ? kDirS : kDirN;
+    dirtry[4] = deltay > 0 ? kDirN : kDirS;
+    if (std::abs(deltax) > std::abs(deltay)) {
+        std::swap(dirtry[1], dirtry[2]);
+        std::swap(dirtry[3], dirtry[4]);
+    }
+    if (rnd8() < 128) {
+        std::swap(dirtry[1], dirtry[2]);
+        std::swap(dirtry[3], dirtry[4]);
+    }
+    dirtry[0] = kDiagonal[dirtry[1]][dirtry[2]];
+    int dn = -1;
+    for (int i = 0; i < 5; ++i) {
+        if (dirtry[i] == kDirNoDir || dirtry[i] == turnaround)
+            continue;
+        a.ai_dir = dirtry[i];
+        if (ai_try_walk(a, dn))
+            return;
+    }
+    if (turnaround != kDirNoDir) {
+        a.ai_dir = turnaround;
+        if (ai_try_walk(a, dn))
+            return;
+    }
+    a.ai_dir = kDirNoDir;
+}
+
+// Slice 2 lands CheckSight/CheckLine/SightPlayer/FirstSighting; until then
+// nobody ever sees the player and patrols just walk.
+bool Simulation::ai_sight_player(Actor&) {
+    return false;
 }
 
 // ------------------------------------------------------------- output

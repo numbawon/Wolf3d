@@ -21,7 +21,7 @@ struct Actor {
     std::uint16_t x = 0;  // cell
     std::uint16_t y = 0;
     const ActorDef* def = nullptr;
-    std::uint8_t direction = 0;  // N/E/S/W (orientable enemies)
+    std::uint8_t direction = 0;  // 1992 map offset (0=E, 1=N, 2=W, 3=S)
     // 1992 state (WS7a): current hit points (set by the Simulation from
     // the difficulty table on construction; 0 for non-enemies) and the
     // item effect this instance carries (collectibles: the def's bo_
@@ -42,6 +42,22 @@ struct Actor {
     // WS7a: ticks remaining until the death scream (1992 die1 state
     // tictime); -1 = already screamed / none pending.
     int scream_ticks = -1;
+    // 1992 AI (WS7b): the plane1 value this actor spawned from (band
+    // decode: stand vs patrol) and the AI state-machine fields. ax/ay are
+    // the 16.16 sub-cell position (x/y stay the current cell for legacy
+    // consumers); ai_tx/ai_ty are the TryWalk destination cell (the 1992
+    // tilex/tiley); ai_distance is the 16.16 budget left before the next
+    // tile-center snap, or -doornum-1 while waiting at a door.
+    std::uint16_t spawn_value = 0;
+    std::int32_t ax = 0, ay = 0;
+    std::int16_t ai_tx = 0, ai_ty = 0;
+    std::int32_t ai_speed = 0;   // 1992 speed units (SPDPATROL = 512)
+    int ai_dir = 8;              // dirtype: 0=E 1=NE 2=N 3=NW 4=W 5=SW 6=S 7=SE, 8=nodir
+    int ai_state = -1;           // walker state-table index; -1 = no AI (static)
+    int ai_ticcount = 0;
+    int ai_area = 0;
+    int ai_distance = 0;
+    std::uint16_t ai_flags = 0;  // FL_AMBUSH (1) / FL_FIRSTATTACK (2)
     // current rendered sprite (main sprite or animation frame)
     std::uint16_t sprite = 0;
 
