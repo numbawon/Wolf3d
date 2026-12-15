@@ -17,6 +17,16 @@ Level Level::from_map(const w3d::Map& m) {
             const std::uint16_t m0 = m.cell0(x, y);
             if (m0 <= 63 || (90 <= m0 && m0 <= 101))
                 lv.blocking[idx] = true;
+            if (90 <= m0 && m0 <= 101) {
+                // 1992 SpawnDoor metadata (WL_GAME.C): even = vertical,
+                // lock = (tile - (vertical ? 90 : 91)) / 2.
+                Level::DoorSpawn ds;
+                ds.x = x;
+                ds.y = y;
+                ds.vertical = (m0 % 2) == 0;
+                ds.lock = (m0 - (ds.vertical ? 90 : 91)) / 2;
+                lv.doors.push_back(ds);
+            }
 
             // entities
             const std::uint16_t m1 = m.cell1(x, y);
@@ -39,6 +49,7 @@ Level Level::from_map(const w3d::Map& m) {
                 a.y = y;
                 a.def = &d;
                 a.sprite = d.sprite;
+                a.bonus = d.bonus;  // 1992 statinfo item (WS7a)
                 lv.actors.push_back(a);
                 if (d.blocking)
                     lv.blocking[idx] = true;
@@ -64,6 +75,7 @@ Level Level::from_map(const w3d::Map& m) {
                     a.y = y;
                     a.def = &d;
                     a.direction = actor_direction(m1);
+                    a.spawn_value = m1;  // 1992 band decode (stand/patrol)
                     a.alive = true;
                     a.sprite = d.sprite;
                     lv.actors.push_back(a);

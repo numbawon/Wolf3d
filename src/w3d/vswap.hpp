@@ -4,7 +4,9 @@
 //   [u16 n][u16 first_sprite][u16 first_sound][n x u32 offsets][n x u16 lengths]
 //   chunks: 0..first_sprite-1 walls (4096B, 8-bit palette idx, column-major)
 //           first_sprite..first_sound-1 sprites
-//           first_sound..n-1 sounds (PCM audio)
+//           first_sound..n-1 digitized SFX: 8-bit unsigned mono samples at
+//           7042 Hz (ORIGSAMPLERATE in the 1992 id sound driver), each in a
+//           fixed 4096-byte chunk (trailing silence is part of the data)
 // Sprite chunk: [u16 first_col][u16 last_col][ncols x u16 coloffs]
 //               [pixel pool][posts]  (posts end exactly at chunk end)
 #pragma once
@@ -35,8 +37,10 @@ struct Vswap {
     // Row-major 64x64 (converted from the file's column-major order).
     std::vector<std::array<std::uint8_t, 64 * 64>> walls;
     std::vector<Sprite> sprites;
-    // (offset, length) of the raw sound chunks.
-    std::vector<std::pair<std::size_t, std::size_t>> sounds;
+    // Digitized SFX, in file order (chunk index = the "digi index" of the
+    // 1992 wolfdigimap). Each entry is the raw 4096-byte chunk: unsigned
+    // 8-bit mono at 7042 Hz (docs/formats.md).
+    std::vector<std::vector<std::uint8_t>> digi;
 
     static Result<Vswap> load(const std::filesystem::path& path);
 };

@@ -129,7 +129,7 @@ Result<Vswap> Vswap::load(const std::filesystem::path& path) {
     Vswap out;
     out.walls.reserve(first_sprite);
     out.sprites.reserve(first_sound - first_sprite);
-    out.sounds.reserve(n - first_sound);
+    out.digi.reserve(n - first_sound);
 
     for (std::size_t i = 0; i < n; ++i) {
         std::uint32_t off = 0;
@@ -162,12 +162,13 @@ Result<Vswap> Vswap::load(const std::filesystem::path& path) {
                 return std::unexpected(sp.error());
             out.sprites.push_back(std::move(*sp));
         } else {
-            out.sounds.emplace_back(off, len);
+            const auto* c = reinterpret_cast<const std::uint8_t*>(chunk.data());
+            out.digi.emplace_back(c, c + chunk.size());
         }
     }
     if (out.walls.size() != first_sprite ||
         out.sprites.size() != static_cast<std::size_t>(first_sound - first_sprite) ||
-        out.sounds.size() != n - first_sound)
+        out.digi.size() != n - first_sound)
         return std::unexpected(make_error(Error::Kind::Corrupt, "vswap: chunk count mismatch"));
     return out;
 }

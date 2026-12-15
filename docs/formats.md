@@ -22,9 +22,9 @@ they appear in, unless stated otherwise.
 | File        | Size (base/) | Purpose                                              |
 |-------------|--------------|------------------------------------------------------|
 | CONFIG.WL6  | 522          | config/version blob ("id software-'92" + zeros)      |
-| VGADICT.WL6 | 1024         | 512 × u16 lookup table (see below)                   |
-| VGAGRAPH.WL6| 275774       | HUD/menu graphics (structure not fully cracked yet)  |
-| VGAHEAD.WL6 | 450          | index table describing VGAGRAPH                      |
+| VGADICT.WL6 | 1024         | Huffman dictionary for VGAGRAPH (see below)          |
+| VGAGRAPH.WL6| 275774       | HUD/menu graphics, Huffman-compressed chunks         |
+| VGAHEAD.WL6 | 450          | 150 × u24 chunk offsets into VGAGRAPH                |
 | GAMEMAPS.WL6| 150652       | map geometry (60 maps)                               |
 | MAPHEAD.WL6 | 402          | index of GAMEMAPS header records                     |
 | VSWAP.WL6   | 1544376      | walls + sprites + sounds (663 chunks)                |
@@ -308,23 +308,146 @@ same reference.
 
 ## VGADICT
 
-1024 bytes = 512 × u16. Values observed 0..~259 (high bits used are 9).
-Values 256..259 also appear as map-plane-1 markers. Semantics: a 16-bit
-lookup table (likely 4-bit-tile → 16-bit-color expansion pairs); not needed
-for VSWAP rendering. Deferred.
+1024 bytes = **255 Huffman nodes × 4 bytes + 4 zero padding bytes**.
+Each node is `[bit0 u16, bit1 u16]` (little-endian). A node value of
+`0..255` is a terminal (emit that byte); `256..511` points to node
+`value − 256`. The root is node **254**.
 
-## VGAGRAPH / VGAHEAD — partially decoded (Phase 5, HUD/menus)
+## VGAGRAPH / VGAHEAD — fully decoded (Phase 5, HUD/menus)
 
-- VGAGRAPH: `[u32 528][12 zero bytes][275770 high-entropy payload]`
-  (m1: 588 / 947975). Payload = 528×512 + 5434. Not Carmack/RLEW, no fixed
-  tile period, contains 0xFFFF. Raw interpretation is noise.
-- VGAHEAD: 450 bytes = 75 × (u16, u16, u16) (m1: 510 = 85 entries).
-  Third field is strictly monotonically increasing (1..1077 / 1..3703);
-  first two fields carry coordinate-like sub-bytes. Almost certainly the
-  index/descriptor table for the VGAGRAPH payload (analogous to
-  MAPHEAD/AUDIOHED).
-- Plan to finish: correlate VGAHEAD entries with payload regions, then
-  render candidate HUD tiles against screenshots of the original HUD.
+### VGAHEAD
+
+```
+(N+1) × u24  little-endian 3-byte byte offsets into VGAGRAPH
+```
+
+- base/.WL6: 150 entries (149 chunks + terminator); m1/.SOD: 170 (169 +
+  terminator). The LAST entry equals the VGAGRAPH file size (EOF sentinel).
+  `0xFFFFFF` marks a sparse (absent) chunk — a chunk's region then ends at
+  the next non-sparse offset.
+- Chunk i occupies `[offsets[i], offsets[next non-sparse ≥ i+1])`.
+
+### VGAGRAPH
+
+Concatenated chunks. Every chunk starts with `[u32 expanded_size]`
+followed by a **Huffman bitstream** decoded with VGADICT. One exception:
+
+1. The TILE8 chunk (chunk 135 in .WL6, chunk 150 in .SOD) has NO u32
+   prefix; its expanded size is implicit. The original id code expects
+   64 B × 72 tiles = 4608 B, but the **GOG files (both games) carry only
+   2240 B** (35 × 64 B tiles) — decode greedily to the end of the
+   region. Each tile is 8×8, 1 byte per pixel (8-bit index).
+2. The 13 extern screen chunks (base 136..148) / 18 (SOD 151..168:
+   ORDERSCREEN, ERRORSCREEN, T_HELPART, T_DEMO0..3, T_ENDART1..6,
+   + 5 SOD-only) DO have the u32; the original decompresses them
+   directly onto the 320×200 deplaned screen. The GOG files hold
+   different, smaller content (u32 = 4008..656 base; 768..6812 SOD) —
+   treat as opaque.
+
+Huffman decoder (bits read **LSB-first** within each byte):
+
+```
+node = 254
+repeat expanded_size times:
+    bit = next stream bit
+    child = nodes[node].bit0 if !bit else nodes[node].bit1
+    if child < 256:  emit child;  node = 254
+    else:            node = child - 256
+```
+
+### Chunk map (.WL6; .SOD has a superset — see GFXV_SOD.H)
+
+| Chunks (.WL6 / .SOD) | Content |
+|--------|---------|
+| 0      | STRUCTPIC: 528 B expanded (base) = **132 × (w u16, h u16)** picture table; `pictable[i]` describes pic chunk `i+3`. SOD: 588 B = 147 entries. |
+| 1      | STARTFONT: small proportional font, glyph height 10 (see below) |
+| 2      | big font (menu/options), glyph height 13 (same structure) |
+| 3..134 / 3..149 | pics: H_BJPIC (3), …, L_GUYPIC (43), …, STATUSBARPIC (86), TITLEPIC (87), …, FACE1A..FACE8A (109..130), GOTGATLINGPIC (131), MUTANTBJPIC (132), GETPSYCHEDPIC (134); SOD adds BJWAITING/GODMODE faces etc. |
+| 135 / 150 | TILE8 chunk (see above; GOG: 2240 B = 35 × 8×8 tiles) |
+| 136..148 / 151..168 | extern screens (see above) |
+
+Note: for every pic, `expanded_size == w·h` exactly (w always a
+multiple of 4) — the plane-packed 4-bit layout occupies the same byte
+count as w·h 8-bit pixels.
+
+### Font chunk
+
+```
+[u16 height]
+[256 × u16 location]   ; byte offset of glyph, RELATIVE TO CHUNK START
+[256 × u8 width]
+[glyph pixel pool: for each non-empty glyph, width × height bytes,
+ row stride = glyph width, byte != 0 = ink, 0 = transparent]
+```
+
+Verified: both fonts decode to clean, readable proportional glyphs
+(ASCII 32..126), 109 / 97 non-empty glyphs respectively.
+
+### Pic pixel layout — byte planes, one 8-bit DAC index per pixel
+
+Pics are stored as **four byte planes**: plane `p` holds every pixel with
+`x ≡ p (mod 4)`, one full 8-bit DAC index per pixel (NOT 4-bit bit-planes):
+
+```
+idx(x, y) = raw[y·(w/4) + (x>>2) + (x&3)·(w/4)·h]
+color = kVgaGamepal[idx]
+```
+
+Cross-checked against Chocolate-Wolfenstein-3D's `VL_MemToScreen` read
+(`source[(j*(w>>2)+(i>>2)) + (i&3)*(w>>2)*h]`, byte used directly as the
+DAC index) and by decoding STATUSBARPIC / TITLEPIC / FACE1A to authentic
+art (blue-panel status bar with FLOOR/SCORE/LIVES/HEALTH/AMMO labels +
+face amulet; the title screen; skin-toned faces) on 2026-12-14.
+
+The earlier revision of this section (and `vga.cpp`) described a 16-color
+4-bit bit-plane layout (`b0+16·b1+32·b2+64·b3` over four plane blocks).
+That reading scrambled colors and produced period-4 stripes on flat
+regions; it survived until WS7b because the HUD was the first visual
+consumer and the FNV goldens were self-referential to the buggy decoder
+(recomputed in the fix: test_formats.cpp).
+
+`kVgaGamepal` is the original id 256-entry DAC palette — 256 × (R,G,B)
+with 6-bit components (0..63; scale ×255/63 for 8-bit), cross-checked
+256/256 against wolf4sdl's `wolfpal.inc`. It is NOT the VSWAP 8-bit
+texture palette in `gamepalette.inc` — that one is the reference engine's
+3D-texture table. Pics use the full 0..255 index range (art is not limited
+to 16 colors).
+
+Verification (real .WL6 data): pictable decodes to 132/132 plausible
+dimensions (e.g. H_BJPIC 96×88, L_GUYPIC 104×88, in-game faces 24×32,
+TITLEPIC 320×200); both fonts render legible glyphs; STATUSBARPIC,
+TITLEPIC, H_BJPIC, L_GUYPIC, GETPSYCHEDPIC ("Get Psyched!" text), and the
+24×32 status faces render as recognizable, correctly-colored pixel art
+(verified by eye 2026-12-14 against the byte-plane layout).
+
+### In-game status bar (draw order, latch coords ×8 px)
+
+The bottom bar occupies the bottom **STATUSLINES = 40** rows (pixel
+rows 160..199; the 3D view is rows 0..159). It is built from latched
+pics: STATUSBARPIC background (**320×40**) at pixel y = 160 first, then
+`StatusDrawPic(x, y, pic)` draws at pixel `(8x, 160+y)` (y measured
+from the top of the status area).
+All values confirmed against the id source (WL_AGENT.C, WL_DEF.H):
+
+- level:   `LatchNumber(2,16,2, mapon+1)`  — 2-digit, right-justified
+- score:   `LatchNumber(6,16,6, score)`    — 6-digit, right-justified
+- lives:   `LatchNumber(14,16,1, lives)`
+- health:  `LatchNumber(21,16,3, health)`  — 3-digit, right-justified
+- ammo:    `LatchNumber(27,16,2, ammo)`
+- face:    `(17,4)`, pic `FACE1APIC + 3·((100−health)/16) + faceframe`,
+  faceframe ∈ {0,1,2} (a rolled 3 becomes 1); health 0 → FACE8APIC
+  (dead face); special one-shots: BJOUCHPIC (SOD heavy-hit),
+  MUTANTBJPIC (died to a knife), GOTGATLINGPIC, BJWAITING1/2PIC,
+  god-mode face (SOD).
+- weapon:  `(32,8)`, pic `KNIFEPIC + weapon` (0..3 = knife/pistol/
+  machine gun/gatling)
+- keys:    gold `(30,4)` GOLDKEYPIC/NOKEYPIC; silver `(30,20)`
+  SILVERKEYPIC/NOKEYPIC
+
+`LatchNumber(x, y, width, n)` right-justifies the decimal string in
+`width` columns, padding the left with N_BLANKPIC; digits come from
+N_0PIC..N_9PIC (chunks 99..108, N_BLANKPIC = 98) — each is a 1×1
+latch unit (8×8 px).
 
 ## CONFIG
 
@@ -395,10 +518,8 @@ these deliberate differences, each pinned by a golden test in
 
 ## Open items (do NOT block the renderer)
 
-1. VGAGRAPH/VGAHEAD exact layout (Phase 5 — HUD & menus).
-2. Meaning of VGADICT table (Phase 5, if 4-bit tiles ever needed).
-3. The 3 mystery bytes after the GAMEMAPS magic.
-4. Plane 1 values 90..97/99 (inert in the sim; see "Map plane value
+1. The 3 mystery bytes after the GAMEMAPS magic.
+2. Plane 1 values 90..97/99 (inert in the sim; see "Map plane value
    semantics" — check rendering in Phase 3).
-5. PCM SFX sample rate (assumed 11025 Hz; unconfirmed — no clean-room
+3. PCM SFX sample rate (assumed 11025 Hz; unconfirmed — no clean-room
    reference decodes the digitised SFX).
