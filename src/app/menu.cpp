@@ -263,10 +263,10 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                      "WOLFENSTEIN 3D", kMenuAccent);
         add_centered(out, w, static_cast<float>(h / 2 - 56), 1.0f,
                      "A MODERN REMAKE", 0u);
-        const char* items[3] = {"NEW GAME", "OPTIONS", "QUIT"};
+        const char* items[4] = {"NEW GAME", "HIGH SCORES", "OPTIONS", "QUIT"};
         std::array<MenuLayout, 4> lay;
-        layout_v_items(w, h, 3, 40, lay);
-        for (int i = 0; i < 3; ++i) {
+        layout_v_items(w, h, 4, 40, lay);
+        for (int i = 0; i < 4; ++i) {
             std::uint32_t flags = 0;
             if (i == s.selection())
                 flags |= kMenuSelected;
@@ -307,6 +307,49 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                      SceneState::kEpisodes[s.episode()].name, 0u);
         add_centered(out, w, static_cast<float>(h / 2 + 44), 1.0f,
                      "PRESS ANY KEY TO BEGIN", 0u);
+        break;
+    }
+    case Scene::EpisodeEnd: {
+        // WS8 slice 3: episode-total screen (plan: "episode-end screen
+        // (total score)"; the 1992 original shows its episode end card in
+        // the internal resolution — full-res modern per Decision 1).
+        add_centered(out, w, static_cast<float>(h / 2 - 88), 3.0f,
+                     "EPISODE COMPLETE", kMenuAccent);
+        add_centered(out, w, static_cast<float>(h / 2 - 40), 1.0f,
+                     SceneState::kEpisodes[s.episode()].name, 0u);
+        char stats[64];
+        std::snprintf(stats, sizeof(stats), "KILLS %d   TREASURES %d   SECRETS %d",
+                      s.stat_kills(), s.stat_treasures(), s.stat_secrets());
+        add_centered(out, w, static_cast<float>(h / 2 + 8), 1.0f, stats, 0u);
+        std::snprintf(stats, sizeof(stats), "TOTAL SCORE %d", s.stat_score());
+        add_centered(out, w, static_cast<float>(h / 2 + 44), 2.0f, stats,
+                      kMenuAccent);
+        add_centered(out, w, static_cast<float>(h - 40), 1.0f,
+                     "PRESS ANY KEY FOR THE HIGH SCORE TABLE", 0u);
+        break;
+    }
+    case Scene::HighScore: {
+        add_centered(out, w, static_cast<float>(h / 2 - 152), 2.0f,
+                     "HIGH SCORES", kMenuAccent);
+        const auto& hs = s.high_scores();
+        float y = static_cast<float>(h / 2 - 112);
+        for (int i = 0; i < 10; ++i) {
+            const auto& e = hs.entries[static_cast<std::size_t>(i)];
+            char row[48];
+            std::snprintf(row, sizeof(row), "%2d.  %-8s %8d", i + 1,
+                          e.name.empty() ? "---" : e.name.c_str(), e.score);
+            add_centered(out, w, y, 1.0f, row, 0u);
+            y += 22.0f;
+        }
+        if (s.high_score_mode() == SceneState::HighScoreMode::EnterName) {
+            char prompt[32];
+            std::snprintf(prompt, sizeof(prompt), "ENTER NAME: %s_",
+                          s.high_score_name().c_str());
+            add_centered(out, w, y + 12.0f, 1.0f, prompt, kMenuAccent);
+            add_centered(out, w, y + 36.0f, 1.0f, "TYPE, ENTER = OK", 0u);
+        } else {
+            add_centered(out, w, y + 12.0f, 1.0f, "PRESS ANY KEY", 0u);
+        }
         break;
     }
     case Scene::Pause: {

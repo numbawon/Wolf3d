@@ -26,6 +26,7 @@
 #include <string>
 
 #include "app/config.hpp"
+#include "highscores.hpp"
 
 namespace w3d::app {
 
@@ -37,7 +38,9 @@ enum class Scene {
     Pause,
     Options,
     Death,
-    Score  // WS8 slice 2: level-end intermission (stats -> next level)
+    Score,  // WS8 slice 2: level-end intermission (stats -> next level)
+    EpisodeEnd,  // WS8 slice 3: episode-total screen after the last level
+    HighScore    // WS8 slice 3: persisted table + name entry
 };
 
 // One discrete input event.
@@ -103,6 +106,21 @@ class SceneState {
     [[nodiscard]] int stat_treasures() const { return stat_treasures_; }
     [[nodiscard]] int stat_secrets() const { return stat_secrets_; }
     [[nodiscard]] int stat_score() const { return stat_score_; }
+    // WS8 slice 3: high-score flow. The table loads lazily on first entry
+    // into the HighScore scene; set_highscores_path redirects it (tests).
+    enum class HighScoreMode { View, EnterName };
+    [[nodiscard]] HighScoreMode high_score_mode() const { return hs_mode_; }
+    [[nodiscard]] const std::string& high_score_name() const { return hs_name_; }
+    [[nodiscard]] const HighScores& high_scores() const { return scores_; }
+    // Confirm the typed name (empty -> "PLAYER"): inserts into the table,
+    // saves, and leaves the list in View mode.
+    void confirm_high_score_name();
+    // Test seam: redirect the persisted table.
+    void set_highscores_path(std::string path) { hs_path_ = std::move(path); }
+    // Enter the HighScore scene (loads the table lazily).
+    void enter_high_score(HighScoreMode mode);
+    // Set the current level directly (tests / harness hooks).
+    void set_level(int l) { level_ = l; }
     // Options screen state (tab 0=Video 1=Audio 2=Controls 3=Gameplay).
     [[nodiscard]] int opt_tab() const { return opt_tab_; }
     [[nodiscard]] int opt_sel() const { return opt_sel_; }
@@ -146,6 +164,14 @@ class SceneState {
     int stat_treasures_ = 0;
     int stat_secrets_ = 0;
     int stat_score_ = 0;
+    // WS8 slice 3: high-score table + name-entry state. The table loads
+    // lazily on first entry into the HighScore scene (hs_path_ empty =
+    // default_highscores_path()).
+    HighScores scores_;
+    HighScoreMode hs_mode_ = HighScoreMode::View;
+    std::string hs_name_;
+    std::string hs_path_;
+    bool hs_loaded_ = false;
     int win_w_ = 640, win_h_ = 400;
 
     // WS4 settings state.

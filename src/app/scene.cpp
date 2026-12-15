@@ -14,7 +14,7 @@ bool same(const std::string& a, const char* b) { return a == b; }
 
 // Title / Pause menu items (WS4: the title is a proper modern menu, per
 // Decision 1 — the original "press any key" is retired).
-constexpr int kTitleItems = 3;  // New Game / Options / Quit
+constexpr int kTitleItems = 4;  // New Game / High Scores / Options / Quit
 constexpr int kPauseItems = 3;  // Resume / Options / Quit to Title
 }  // namespace
 
@@ -90,6 +90,31 @@ void SceneState::set_level_stats(int kills, int treasures, int secrets,
     stat_treasures_ = treasures;
     stat_secrets_ = secrets;
     stat_score_ = score;
+}
+
+// WS8 slice 3: high-score flow. The table loads lazily on first entry;
+// hs_path_ empty = the default location beside the config file.
+void SceneState::enter_high_score(HighScoreMode mode) {
+    if (!hs_loaded_) {
+        scores_.load(hs_path_.empty() ? default_highscores_path() : hs_path_);
+        hs_loaded_ = true;
+    }
+    hs_mode_ = mode;
+    hs_name_.clear();
+    sel_ = 0;
+    hover_ = -1;
+    scene_ = Scene::HighScore;
+}
+
+void SceneState::confirm_high_score_name() {
+    if (!hs_loaded_) {
+        scores_.load(hs_path_.empty() ? default_highscores_path() : hs_path_);
+        hs_loaded_ = true;
+    }
+    scores_.insert(hs_name_.empty() ? std::string("PLAYER") : hs_name_,
+                   stat_score_);
+    scores_.save(hs_path_.empty() ? default_highscores_path() : hs_path_);
+    hs_mode_ = HighScoreMode::View;
 }
 
 void SceneState::open_options_from(Scene from) {
@@ -213,6 +238,8 @@ void SceneState::on_input(const InputEvent& ev) {
                         hover_ = -1;
                         scene_ = Scene::NewGame;
                     } else if (sel_ == 1) {
+                        enter_high_score(HighScoreMode::View);
+                    } else if (sel_ == 2) {
                         open_options_from(Scene::Title);
                     } else {
                         quit_ = true;
@@ -235,6 +262,8 @@ void SceneState::on_input(const InputEvent& ev) {
                         hover_ = -1;
                         scene_ = Scene::NewGame;
                     } else if (hit == 1) {
+                        enter_high_score(HighScoreMode::View);
+                    } else if (hit == 2) {
                         open_options_from(Scene::Title);
                     } else {
                         quit_ = true;
@@ -284,6 +313,42 @@ void SceneState::on_input(const InputEvent& ev) {
             if (ev.kind == InputEvent::KeyDown ||
                 ev.kind == InputEvent::MouseClick)
                 scene_ = Scene::Game;
+            break;
+
+        case Scene::EpisodeEnd:
+            // WS8 slice 3: episode-total screen; a qualifying run enters
+            // name entry, otherwise the table is shown as-is.
+            if (ev.kind == InputEvent::KeyDown ||
+                ev.kind == InputEvent::MouseClick) {
+                if (!hs_loaded_) {
+                    scores_.load(
+                        hs_path_.empty() ? default_highscores_path() : hs_path_);
+                    hs_loaded_ = true;
+                }
+                enter_high_score(scores_.qualifies(stat_score_)
+                                     ? HighScoreMode::EnterName
+                                     : HighScoreMode::View);
+            }
+            break;
+
+        case Scene::HighScore:
+            if (hs_mode_ == HighScoreMode::EnterName &&
+                ev.kind == InputEvent::KeyDown) {
+                // Name entry: type (keys arrive lower-cased), backspace,
+                // Enter confirms; 8 characters max.
+                if (same(ev.key, "return")) {
+                    confirm_high_score_name();
+                } else if (same(ev.key, "backspace")) {
+                    if (!hs_name_.empty())
+                        hs_name_.pop_back();
+                } else if (ev.key.size() == 1 && hs_name_.size() < 8) {
+                    hs_name_ += ev.key;
+                }
+            } else if (hs_mode_ == HighScoreMode::View &&
+                       (ev.kind == InputEvent::KeyDown ||
+                        ev.kind == InputEvent::MouseClick)) {
+                scene_ = Scene::Title;
+            }
             break;
 
         case Scene::Game:
@@ -426,7 +491,9 @@ void SceneState::on_input(const InputEvent& ev) {
                     level_ = next;
                     scene_ = Scene::Game;
                 } else {
-                    scene_ = Scene::Title;
+                    // WS8 slice 3: the episode's last level ends on the
+                    // episode-total screen, not straight back to Title.
+                    scene_ = Scene::EpisodeEnd;
                 }
             }
             break;
@@ -457,6 +524,14 @@ SceneState SceneState::from_name(const std::string& name) {
         s.episode_ = 0;
         s.level_ = kEpisodes[0].first_level;
         s.set_level_stats(12, 5, 2, 34500);
+    } else if (name == "episodeend") {
+        // WS8 slice 3: episode-total screen menu-shot evidence.
+        s.scene_ = Scene::EpisodeEnd;
+        s.set_level_stats(12, 5, 2, 34500);
+    } else if (name == "highscore") {
+        // WS8 slice 3: the table view (loads from the default path).
+        s.scene_ = Scene::HighScore;
+        s.enter_high_score(SceneState::HighScoreMode::View);
     } else if (name.rfind("options", 0) == 0) {
         // Harness hook: "options" or "options:<tab 0-3>" (menu-shot
         // evidence per tab).

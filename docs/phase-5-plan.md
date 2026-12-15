@@ -1124,6 +1124,21 @@ Rebind UI (Controls section of options, full-res modern):
     patrol goldens stay isolated from the new sight. All 7 suites green.
 
 8. Screens: level intro, score, death, episode end, high scores (persist).
+   - WS8 SLICE 3 DONE (2026-12-15): episode-end screen (episode name +
+     kills/treasures/secrets + TOTAL SCORE) after the episode's last
+     level (the Score scene's boundary confirm now lands there instead of
+     Title), then the persisted high-score table: highscores.json beside
+     config.json (separate file per the plan), 50-entry table (size
+     assumed until confirmed from public docs), lazy load with
+     corrupt/missing -> defaults, name entry (8 chars, Enter confirms,
+     empty -> PLAYER) when the run qualifies, view otherwise; the title
+     menu gains a HIGH SCORES item (4 items; mouse + keyboard). Goldens:
+     test_scene.cpp highscores_flow (title item, episode boundary ->
+     EpisodeEnd -> EnterName -> insert -> save -> reload -> zero-score
+     non-qualification) + re-pinned title/options/mouse/layout tests for
+     the 4-item menu. Menu-shot evidence: ws8_ee/ws8_hs (by eye, clean).
+     Deviation 7: the 1992 episode-end card is an internal-res graphic;
+     per Decision 1 the screens are full-res modern text.
 9. Rebind UI: action list, capture state, conflict rules, reset, persist.
 10. Polish within scope: F12 screenshot (stb_image_write), difficulty
     semantics, episode select names. (show-FPS moved to WS4 per the

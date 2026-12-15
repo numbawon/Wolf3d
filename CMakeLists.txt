@@ -80,7 +80,8 @@ endif()
 add_library(w3d_appui STATIC
     src/app/scene.cpp
     src/app/menu.cpp
-    src/app/config.cpp)
+    src/app/config.cpp
+    src/app/highscores.cpp)
 target_include_directories(w3d_appui PUBLIC src)
 target_link_libraries(w3d_appui PUBLIC w3d_audio)
 if(MSVC)
