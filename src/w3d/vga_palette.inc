@@ -1,7 +1,9 @@
 // Auto-generated from the id gamepal[] 6-bit DAC palette (reference/original
-// x64_gamepal.c): 256 entries, 6-bit RGB components scaled to 8-bit.
-// This is the DEPLANE palette for VGAGRAPH pics (16-color 4-bit,
-// color = b0 + 16*b1 + 32*b2 + 64*b3) — NOT the VSWAP texture palette.
+// x64_gamepal.c; cross-checked 256/256 against wolf4sdl's wolfpal.inc):
+// 256 entries, 6-bit RGB components scaled to 8-bit.
+// This is the DEPLANE palette for VGAGRAPH pics — every pixel carries ONE
+// full 8-bit DAC index (stored in four byte planes, plane = x&3), NOT a
+// 16-color 4-bit value. It is NOT the VSWAP texture palette.
 // Stored as 0xAABBGGRR little-endian u32: R = low byte, G = second, B = third.
 inline constexpr std::uint32_t kVgaGamepal[256] = {
     0xff000000, 0xffaa0000, 0xff00aa00, 0xffaaaa00, 0xff0000aa, 0xffaa00aa, 0xff0055aa, 0xffaaaaaa,

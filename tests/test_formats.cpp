@@ -352,21 +352,23 @@ static void test_vga_base() {
                      static_cast<std::size_t>(p.w) * p.h * 4u);
     }
 
-    // Anchor pixels (center of each pic).
+    // Anchor pixels (center of each pic). Recomputed 2026-12-14 after the
+    // byte-plane deplane fix (see docs/formats.md bugfix #9); centers land
+    // on plausible subject colors (BJ gray shirt, guard uniform, face skin).
     {
         const auto* px = v.pics[0].at(48, 44);       // H_BJPIC
-        CHECK_EQ(px[0], 186u); CHECK_EQ(px[1], 255u); CHECK_EQ(px[2], 255u);
+        CHECK_EQ(px[0], 85u); CHECK_EQ(px[1], 85u); CHECK_EQ(px[2], 85u);
         px = v.pics[40].at(52, 44);                  // L_GUYPIC
-        CHECK_EQ(px[0], 255u); CHECK_EQ(px[1], 255u); CHECK_EQ(px[2], 218u);
+        CHECK_EQ(px[0], 93u); CHECK_EQ(px[1], 64u); CHECK_EQ(px[2], 32u);
         px = v.pics[84].at(160, 100);                // TITLEPIC
-        CHECK_EQ(px[0], 255u); CHECK_EQ(px[1], 186u); CHECK_EQ(px[2], 186u);
+        CHECK_EQ(px[0], 0u); CHECK_EQ(px[1], 0u); CHECK_EQ(px[2], 113u);
         px = v.pics[131].at(112, 24);                // GETPSYCHEDPIC
-        CHECK_EQ(px[0], 222u); CHECK_EQ(px[1], 222u); CHECK_EQ(px[2], 222u);
+        CHECK_EQ(px[0], 170u); CHECK_EQ(px[1], 170u); CHECK_EQ(px[2], 170u);
         px = v.pics[106].at(12, 16);                 // FACE1A
-        CHECK_EQ(px[0], 218u); CHECK_EQ(px[1], 255u); CHECK_EQ(px[2], 255u);
+        CHECK_EQ(px[0], 255u); CHECK_EQ(px[1], 218u); CHECK_EQ(px[2], 198u);
     }
     // Whole-image golden: any decode/palette change flips this.
-    CHECK_EQ(vga_rgba_hash(v), 0x39CFD9ECu);
+    CHECK_EQ(vga_rgba_hash(v), 0x056F39E3u);
 
     // Fonts: height, glyph metrics, ink totals.
     CHECK_EQ(v.smallFont.height, 10u);
@@ -402,7 +404,7 @@ static void test_vga_sod() {
     CHECK_EQ(vga_font_ink(v.smallFont), 2239u);  // identical to base
     CHECK_EQ(vga_font_ink(v.bigFont), 4789u);
     CHECK_EQ(v.tiles.size(), 2240u);
-    CHECK_EQ(vga_rgba_hash(v), 0xFD2DED9Au);
+    CHECK_EQ(vga_rgba_hash(v), 0x4C1B9371u);
 }
 
 static Register r_vga_base("vga_base", test_vga_base);

@@ -383,32 +383,42 @@ count as w·h 8-bit pixels.
 Verified: both fonts decode to clean, readable proportional glyphs
 (ASCII 32..126), 109 / 97 non-empty glyphs respectively.
 
-### Pic pixel layout — "deplaned" 4-bit, plane-major
+### Pic pixel layout — byte planes, one 8-bit DAC index per pixel
 
-Pics are 16-color (4-bit) images stored **plane-major**: four blocks of
-`h × (w/4)` bytes. Byte `(plane p, row y, byte cx)` holds four pixels
-`(4·cx .. 4·cx+3, y)`; **bit k (LSB = leftmost pixel) is plane k**.
+Pics are stored as **four byte planes**: plane `p` holds every pixel with
+`x ≡ p (mod 4)`, one full 8-bit DAC index per pixel (NOT 4-bit bit-planes):
 
 ```
-pixel (x, y) = (b0,b1,b2,b3) with b_p = bit (x & 3) of byte p·h·(w/4) + y·(w/4) + (x/4)
-color = gamepal_deplane[b0 + 16·b1 + 32·b2 + 64·b3]
+idx(x, y) = raw[y·(w/4) + (x>>2) + (x&3)·(w/4)·h]
+color = kVgaGamepal[idx]
 ```
 
-`gamepal_deplane` is the original id 256-entry DAC palette — 256 ×
-(R,G,B) with 6-bit components (0..63; scale ×255/63 for 8-bit). It is the
-`gamepal[]` array of the id source (recovered from the public
-reference/original tree; NOT the VSWAP 8-bit texture palette in
-`gamepalette.inc` — that one is the reference engine's 3D-texture table).
-Entries [p·16 .. p·16+15] are plane p's 16 colors; a face uses e.g.
-indices {0,1,16,17,32,33,48,49,64,65,…} (black/blue/white/gray/red/dark
-red/pink-skin tones/light yellow/…).
+Cross-checked against Chocolate-Wolfenstein-3D's `VL_MemToScreen` read
+(`source[(j*(w>>2)+(i>>2)) + (i&3)*(w>>2)*h]`, byte used directly as the
+DAC index) and by decoding STATUSBARPIC / TITLEPIC / FACE1A to authentic
+art (blue-panel status bar with FLOOR/SCORE/LIVES/HEALTH/AMMO labels +
+face amulet; the title screen; skin-toned faces) on 2026-12-14.
+
+The earlier revision of this section (and `vga.cpp`) described a 16-color
+4-bit bit-plane layout (`b0+16·b1+32·b2+64·b3` over four plane blocks).
+That reading scrambled colors and produced period-4 stripes on flat
+regions; it survived until WS7b because the HUD was the first visual
+consumer and the FNV goldens were self-referential to the buggy decoder
+(recomputed in the fix: test_formats.cpp).
+
+`kVgaGamepal` is the original id 256-entry DAC palette — 256 × (R,G,B)
+with 6-bit components (0..63; scale ×255/63 for 8-bit), cross-checked
+256/256 against wolf4sdl's `wolfpal.inc`. It is NOT the VSWAP 8-bit
+texture palette in `gamepalette.inc` — that one is the reference engine's
+3D-texture table. Pics use the full 0..255 index range (art is not limited
+to 16 colors).
 
 Verification (real .WL6 data): pictable decodes to 132/132 plausible
 dimensions (e.g. H_BJPIC 96×88, L_GUYPIC 104×88, in-game faces 24×32,
-TITLEPIC 320×200); both fonts render legible glyphs; H_BJPIC, L_GUYPIC,
-TITLEPIC, GETPSYCHEDPIC ("Get Psyched!" text), and the 24×32 status faces
-(all 22) render as recognizable pixel art — faces, icons, digits — with
-the palette above.
+TITLEPIC 320×200); both fonts render legible glyphs; STATUSBARPIC,
+TITLEPIC, H_BJPIC, L_GUYPIC, GETPSYCHEDPIC ("Get Psyched!" text), and the
+24×32 status faces render as recognizable, correctly-colored pixel art
+(verified by eye 2026-12-14 against the byte-plane layout).
 
 ### In-game status bar (draw order, latch coords ×8 px)
 

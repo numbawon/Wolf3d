@@ -348,6 +348,16 @@ Status: IN PROGRESS on branch phase-5-ui-hud.
   right turn, E = right strafe. Fix: the input.cpp default table, the
   --script harness key_mask (main.cpp), test_input_keymap pinning, and
   the README controls table. All 7 suites green (13183 checks).
+- BUGFIX (WS7b, 2026-12-14, #9): VGAGRAPH pic decode read 4-bit bit-planes
+  (`b0+16·b1+32·b2+64·b3` across four plane blocks); the true layout is
+  four **byte** planes — plane = x&3, one full 8-bit DAC index per pixel
+  (authority: Chocolate-Wolfenstein-3D's VL_MemToScreen; confirmed by
+  decoding STATUSBARPIC/TITLEPIC/FACE1A to authentic art). Surfaced by
+  the WS7b HUD: the bar decoded with scrambled colors and period-4
+  stripes — the HUD was the first visual consumer, and the P5.1 FNV
+  goldens were self-referential to the buggy decoder. Fix: vga.cpp
+  deplane; goldens + anchors recomputed (base 0x056F39E3, SOD
+  0x4C1B9371); docs/formats.md corrected. All 7 suites green.
 - WS7a (2026-12-10/11): the 1992 combat core in the sim (authority:
   the 1992 id source in scratch w3d_ref/idsrc — WL_AGENT.C T_Attack/
   GetBonus/face, id_WL_ACT2.C starthitpoints/A_DeathScream,

@@ -92,29 +92,29 @@ std::size_t huff_expand_greedy(std::span<const std::uint8_t> data,
     return out.size();
 }
 
-// Deplane: plane-major 4-bit pixels -> RGBA (A = 255), kVgaGamepal lookup.
+// Deplane: byte-plane layout -> RGBA (A = 255), kVgaGamepal lookup.
+// The file stores four BYTE planes (not bit planes): plane p holds every
+// pixel with x ≡ p (mod 4), one full 8-bit DAC index per pixel:
+//   idx(x, y) = raw[y*(w/4) + (x>>2) + (x&3)*(w/4)*h]
+// Verified against Chocolate-Wolfenstein-3D's VL_MemToScreen read and by
+// decoding STATUSBARPIC/TITLEPIC to the authentic art (2026-12-14). The
+// previous 4-bit bit-plane reading scrambled colors and produced period-4
+// stripes; it was never caught because the FNV goldens were self-referential.
 void deplane(const std::uint8_t* raw, std::uint16_t w, std::uint16_t h,
              std::vector<std::uint8_t>& rgba) {
     const std::size_t pw = static_cast<std::size_t>(w) / 4;
+    const std::size_t pstride = pw * static_cast<std::size_t>(h);
     rgba.resize(static_cast<std::size_t>(w) * h * 4);
     for (std::size_t y = 0; y < h; ++y) {
         for (std::size_t cx = 0; cx < pw; ++cx) {
-            const std::size_t o = y * pw + cx;
-            const std::uint8_t b0 = raw[o];
-            const std::uint8_t b1 = raw[h * pw + o];
-            const std::uint8_t b2 = raw[2 * h * pw + o];
-            const std::uint8_t b3 = raw[3 * h * pw + o];
-            for (std::size_t k = 0; k < 4; ++k) {
-                const std::uint32_t idx = (((b0 >> k) & 1u)) |
-                                          ((((b1 >> k) & 1u)) << 4) |
-                                          ((((b2 >> k) & 1u)) << 5) |
-                                          ((((b3 >> k) & 1u)) << 6);
+            for (std::size_t p = 0; p < 4; ++p) {
+                const std::uint32_t idx = raw[y * pw + cx + p * pstride];
                 const std::uint32_t c = kVgaGamepal[idx];
-                std::uint8_t* p = &rgba[(y * w + cx * 4 + k) * 4];
-                p[0] = static_cast<std::uint8_t>(c);
-                p[1] = static_cast<std::uint8_t>(c >> 8);
-                p[2] = static_cast<std::uint8_t>(c >> 16);
-                p[3] = 0xFF;
+                std::uint8_t* pix = &rgba[(y * w + cx * 4 + p) * 4];
+                pix[0] = static_cast<std::uint8_t>(c);
+                pix[1] = static_cast<std::uint8_t>(c >> 8);
+                pix[2] = static_cast<std::uint8_t>(c >> 16);
+                pix[3] = 0xFF;
             }
         }
     }

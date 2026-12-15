@@ -1,4 +1,4 @@
-// w3d/vga.hpp — VGAGRAPH HUD/menu graphics (Huffman + 4-plane 4-bit deplane).
+// w3d/vga.hpp — VGAGRAPH HUD/menu graphics (Huffman + byte-plane deplane).
 //
 // Layout (docs/formats.md):
 //   VGAHEAD: (N+1) x u24 (3-byte LE) byte offsets into VGAGRAPH; the last

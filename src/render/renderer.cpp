@@ -1149,8 +1149,11 @@ void Renderer::render_frame(const Frame& f,
                              nullptr, 1, &bar);
         VkBufferImageCopy bic{};
         bic.bufferOffset = 0;
-        bic.bufferRowLength = static_cast<VkDeviceSize>(W) * 4;
-        bic.bufferImageHeight = 40u * S;
+        // bufferRowLength is in TEXELS, not bytes (0 = tightly packed to
+        // imageExtent width); the old W*4 made the copy read a 4x stride
+        // and fill only the first quarter of the bar image rows.
+        bic.bufferRowLength = 0;
+        bic.bufferImageHeight = 0;
         bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bic.imageOffset = {0, 0, 0};
         bic.imageExtent = {static_cast<uint32_t>(W), 40u * S, 1};
