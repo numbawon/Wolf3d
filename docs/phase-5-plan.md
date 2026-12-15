@@ -1083,6 +1083,15 @@ Rebind UI (Controls section of options, full-res modern):
      tests/test_sim.cpp door_model_1992 (open timeline + area connect +
      gated sound, hold-open/auto-close, silent unconnected area, close
      refusal); walk_all_maps transcripts unchanged (byte-identical).
+  - WS7b MATRIX RUN (2026-12-15): the scripted E1M1 matrix now runs end
+    to end: walk east, open the door, push in, shots — a guard hears the
+    madenoise through the opened area connection and arrives in a chase
+    pose in view (window shot e1m1_c5: guard walk frame, opened door
+    panels, dead-guard prop, HUD intact). FOUND + FIXED on the way: the
+    script parser implemented the hold-fire form as "START shoot END"
+    while the header (and every caller) documents "START END shoot" —
+    the documented form fell through to the movement branch and was
+    silently dropped (ammo never moved). main.cpp now accepts both.
   - WS7b AI SLICE 2 DONE (2026-12-14): full enemy AI for the five regular
     classes (guard/officer/SS/dog/mutant; bosses stay static, TODO with
     boss AI). Sight: CheckSight (area gate, MINSIGHT auto-sight, cardinal

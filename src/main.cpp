@@ -452,6 +452,25 @@ struct Script {
             // Second token: event name or range end.
             std::string second;
             is >> second;
+            // "START END shoot" (the documented form): a numeric second
+            // token followed by the shoot keyword holds the trigger over
+            // START..END-1 with a down edge at START.
+            {
+                std::string third;
+                bool second_numeric = !second.empty();
+                for (char c : second)
+                    if (c < '0' || c > '9')
+                        second_numeric = false;
+                if (second_numeric && (is >> third) && third == "shoot") {
+                    long end = std::stol(second);
+                    if (end > static_cast<long>(ticks))
+                        end = static_cast<long>(ticks);
+                    shoot[static_cast<std::size_t>(start)] = true;
+                    for (long t = start; t < end; ++t)
+                        shoot_hold[static_cast<std::size_t>(t)] = true;
+                    continue;
+                }
+            }
             if (second == "shoot") {
                 shoot[static_cast<std::size_t>(start)] = true;
                 // WS7a: "START END shoot" — a third token (the range end)
