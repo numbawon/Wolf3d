@@ -419,6 +419,7 @@ bool Config::operator==(const Config& o) const {
            audio.music_on == o.audio.music_on &&
            audio.device_id == o.audio.device_id &&
            controls.mouse_sensitivity == o.controls.mouse_sensitivity &&
+           controls.bindings == o.controls.bindings &&
            gameplay.difficulty == o.gameplay.difficulty &&
            gameplay.fog == o.gameplay.fog;
 }
@@ -561,6 +562,37 @@ bool config_from_json(const JsonValue& root, Config& c) {
             c.controls.mouse_sensitivity =
                 as_double_clamped(v->find("mouse_sensitivity"), 1.0, kSensMin,
                                   kSensMax);
+            // WS9: bindings overrides (tolerant: missing/wrong type ->
+            // empty; unknown action keys dropped).
+            if (const JsonValue* b = v->find("bindings")) {
+                if (b->type == JsonValue::T::Object) {
+                    std::string* slots[11] = {
+                        &c.controls.bindings.forward,
+                        &c.controls.bindings.back,
+                        &c.controls.bindings.turn_left,
+                        &c.controls.bindings.turn_right,
+                        &c.controls.bindings.strafe_left,
+                        &c.controls.bindings.strafe_right,
+                        &c.controls.bindings.fire,
+                        &c.controls.bindings.activate,
+                        &c.controls.bindings.pause,
+                        &c.controls.bindings.screenshot,
+                        &c.controls.bindings.fullscreen};
+                    for (int i = 0; i < 11; ++i) {
+                        if (const JsonValue* k = b->find(kBindingActions[i]))
+                            if (k->type == JsonValue::T::String) {
+                                *slots[i] = k->str;
+                                // An override equal to the built-in
+                                // primary is behaviorally "no override";
+                                // collapse it so default round-trips stay
+                                // ==-equal (the written table is the
+                                // effective one, per the plan).
+                                if (*slots[i] == kDefaultBindingKeys[i])
+                                    slots[i]->clear();
+                            }
+                    }
+                }
+            }
         }
     }
 
@@ -620,6 +652,25 @@ JsonValue config_to_json(const Config& c) {
     controls.type = JsonValue::T::Object;
     controls.obj.push_back(
         keyval("mouse_sensitivity", num(c.controls.mouse_sensitivity)));
+    // WS9: the effective binding table (override when set, built-in
+    // primary otherwise), written in full per the plan.
+    {
+        const std::string* ov[11] = {
+            &c.controls.bindings.forward,      &c.controls.bindings.back,
+            &c.controls.bindings.turn_left,    &c.controls.bindings.turn_right,
+            &c.controls.bindings.strafe_left,  &c.controls.bindings.strafe_right,
+            &c.controls.bindings.fire,         &c.controls.bindings.activate,
+            &c.controls.bindings.pause,        &c.controls.bindings.screenshot,
+            &c.controls.bindings.fullscreen};
+        JsonValue bindings;
+        bindings.type = JsonValue::T::Object;
+        for (int i = 0; i < 11; ++i)
+            bindings.obj.push_back(keyval(
+                kBindingActions[i],
+                sval(ov[i]->empty() ? std::string(kDefaultBindingKeys[i])
+                                    : *ov[i])));
+        controls.obj.push_back(keyval("bindings", bindings));
+    }
 
     JsonValue gameplay;
     gameplay.type = JsonValue::T::Object;

@@ -373,7 +373,76 @@ void test_cli_precedence() {
 }  // namespace
 
 // ------------------------------------------------------------ registration
+// WS9: bindings schema — defaults (no overrides), the effective-table
+// write, override round-trips, and tolerant mapping for a malformed
+// bindings section.
+void test_bindings_roundtrip() {
+    g_current = "bindings_roundtrip";
+    const char* tmp = std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "";
+    std::filesystem::path dir =
+        (tmp && *tmp) ? std::filesystem::path(tmp)
+                      : std::filesystem::temp_directory_path();
+    const std::filesystem::path path = dir / "w3d_cfg_bindings.json";
+    std::filesystem::remove(path);
+
+    // Defaults: no overrides anywhere.
+    Config c;
+    for (int i = 0; i < 11; ++i) {
+        const std::string* ov[11] = {
+            &c.controls.bindings.forward,      &c.controls.bindings.back,
+            &c.controls.bindings.turn_left,    &c.controls.bindings.turn_right,
+            &c.controls.bindings.strafe_left,  &c.controls.bindings.strafe_right,
+            &c.controls.bindings.fire,         &c.controls.bindings.activate,
+            &c.controls.bindings.pause,        &c.controls.bindings.screenshot,
+            &c.controls.bindings.fullscreen};
+        CHECK(ov[i]->empty());
+    }
+    std::string err;
+    CHECK(save_config(path, c, err));
+    LoadResult r = load_config(path);
+    CHECK(r.file_valid);
+    // The written table is the EFFECTIVE one: built-in primaries come
+    // back collapsed to "no override" (behavior-identical by design).
+    CHECK(r.cfg.controls.mouse_sensitivity == c.controls.mouse_sensitivity);
+    CHECK(r.cfg.controls.bindings.forward.empty());
+    // The written table is the EFFECTIVE one: built-in primaries.
+    {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const std::string text = ss.str();
+        CHECK(text.find("\"forward\": \"Up\"") != std::string::npos ||
+              text.find("\"forward\":\"Up\"") != std::string::npos);
+        CHECK(text.find("\"fullscreen\": \"F11\"") != std::string::npos ||
+              text.find("\"fullscreen\":\"F11\"") != std::string::npos);
+    }
+
+    // Overrides round-trip through save/load.
+    Config d;
+    d.controls.bindings.forward = "W";
+    d.controls.bindings.fire = "Mouse1";
+    d.controls.bindings.pause = "";  // clear = built-in Escape
+    CHECK(save_config(path, d, err));
+    LoadResult r2 = load_config(path);
+    CHECK(r2.file_valid);
+    CHECK(r2.cfg.controls.bindings.forward == "W");
+    CHECK(r2.cfg.controls.bindings.fire == "Mouse1");
+    CHECK(r2.cfg.controls.bindings.pause.empty());  // clear = built-in
+
+    // Tolerant: a non-object bindings section falls back to defaults.
+    {
+        std::ofstream f(path, std::ios::trunc);
+        f << "{\"version\": 1, \"controls\": {\"bindings\": 7}}";
+    }
+    LoadResult r3 = load_config(path);
+    CHECK(r3.file_valid);  // tolerant mapping, not a parse failure
+    CHECK(r3.cfg.controls.bindings.forward.empty());
+
+    std::filesystem::remove(path);
+}
+
 static Register r_json("json_parser", test_json_parser);
+static Register r_bind("bindings_roundtrip", test_bindings_roundtrip);
 static Register r_rt("roundtrip", test_roundtrip);
 static Register r_tol("tolerant_mapping", test_tolerant_mapping);
 static Register r_io("file_io", test_file_io);
