@@ -108,6 +108,37 @@ enum SndName : int {
 };
 inline constexpr int kNumSounds = 87;
 
+// Display names for the enum (debug output, the play-all-SFX tool, logs);
+// index 86 (kLastSound, the sentinel) has no sound and returns "".
+[[nodiscard]] inline const char* snd_name(int i) {
+    static constexpr const char* kNames[] = {
+        "HitWall",    "SelectWpn",  "SelectItem", "HeartBeat",
+        "MoveGun2",   "MoveGun1",   "NoWay",      "NaziHitPlayer",
+        "SchabbThrow", "PlayerDeath", "DogDeath",  "AtkGatling",
+        "GetKey",     "NoItem",     "Walk1",      "Walk2",
+        "TakeDamage", "GameOver",   "OpenDoor",   "CloseDoor",
+        "DoNothing",  "Halt",       "DeathScream2", "AtkKnife",
+        "AtkPistol",  "DeathScream3", "AtkMachineGun", "HitEnemy",
+        "ShootDoor",  "DeathScream1", "GetMachine", "GetAmmo",
+        "Shoot",      "Health1",    "Health2",    "Bonus1",
+        "Bonus2",     "Bonus3",     "GetGatling", "EscPressed",
+        "LevelDone",  "DogBark",    "EndBonus1",  "EndBonus2",
+        "Bonus1Up",   "Bonus4",     "PushWall",   "NoBonus",
+        "Percent100", "BossActive", "Mutti",      "Schutzad",
+        "Ahhhg",      "Die",        "Eva",        "Gutentag",
+        "Leben",      "Scheist",    "NaziFire",   "BossFire",
+        "SsFire",     "Slurpie",    "TotHund",    "Meingott",
+        "Schabbshah", "Hitlerha",   "Spion",      "NeinSoVas",
+        "DogAttack",  "Flamethrower", "MechStep", "Goo",
+        "Yeah",       "DeathScream4", "DeathScream5", "DeathScream6",
+        "DeathScream7", "DeathScream8", "DeathScream9", "Donner",
+        "Eine",       "Erlauben",   "Kein",       "Mein",
+        "Rose",       "MissileFire"};
+    if (i < 0 || i >= static_cast<int>(sizeof(kNames) / sizeof(kNames[0])))
+        return "";
+    return kNames[i];
+}
+
 // wolfdigimap (registered WL6): soundname -> VSWAP digi index, -1 = FM only.
 inline constexpr int kDigiMap[kNumSounds] = {
     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,   // 0..9

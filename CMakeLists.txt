@@ -176,6 +176,17 @@ else()
   target_compile_options(w3d_tool_audio_dump PRIVATE -Wall -Wextra)
 endif()
 
+# Play-all-SFX aid: every 1992 soundname in order through the output device.
+add_executable(w3d_tool_sfx_all tools/w3d_sfx_all.cpp)
+target_link_libraries(w3d_tool_sfx_all PRIVATE w3d_appui w3d_data)
+target_compile_definitions(w3d_tool_sfx_all PRIVATE
+    W3D_GAME_DIR_DEFAULT="${W3D_GAME_DIR}")
+if(MSVC)
+  target_compile_options(w3d_tool_sfx_all PRIVATE /W4 /permissive- /utf-8)
+else()
+  target_compile_options(w3d_tool_sfx_all PRIVATE -Wall -Wextra)
+endif()
+
 # Phase 3: renderer.
 # Links the pinned arm64 Vulkan loader (built from source in .build/deps);
 # the system's System32 vulkan-1.dll is x64 and would force Prism
