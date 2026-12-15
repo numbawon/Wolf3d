@@ -1207,6 +1207,18 @@ int main(int argc, char** argv) {
                         if (scene_sim->player_dead() &&
                             scene.scene() == w3d::app::Scene::Game)
                             scene.notify_player_died();
+                        // WS8 slice 2: level exit -> intermission (1992
+                        // ex_completed). Feed the finished level's tally to
+                        // the Score screen; the confirm's level advance reloads
+                        // via ensure_sim (scene_sim_level != scene.level()).
+                        if (scene_sim->level_completed() &&
+                            scene.scene() == w3d::app::Scene::Game) {
+                            scene.set_level_stats(scene_sim->score().kills,
+                                                  scene_sim->score().treasures,
+                                                  scene_sim->score().secrets,
+                                                  scene_sim->run().score);
+                            scene.notify_level_completed();
+                        }
                         // WS5: consume sim events and map them to audio.
                         // WS6: Rumble events also reach the gamepad.
                         if (audio_dev)

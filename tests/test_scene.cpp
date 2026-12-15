@@ -559,6 +559,58 @@ void test_death_flow() {
     check_centered(md, 640);
 }
 
+void test_score_flow() {
+    // WS8 slice 2: level exit -> intermission -> next level (1992
+    // ex_completed -> LevelCompleted). The app feeds the finished level's
+    // tally; confirm advances (the app reloads via ensure_sim).
+    SceneState s = SceneState::from_name("game");
+    CHECK(s.scene() == Scene::Game);
+    CHECK(s.level() == 0);
+    s.set_level_stats(12, 5, 2, 34500);
+    s.notify_level_completed();
+    CHECK(s.scene() == Scene::Score);
+    CHECK(s.stat_kills() == 12);
+    CHECK(s.stat_treasures() == 5);
+    CHECK(s.stat_secrets() == 2);
+    CHECK(s.stat_score() == 34500);
+    // notify only fires from the Game scene.
+    SceneState t;
+    t.notify_level_completed();
+    CHECK(t.scene() == Scene::Title);
+    // Confirm advances to the next level.
+    keydown(s, "return");
+    CHECK(s.scene() == Scene::Game);
+    CHECK(s.level() == 1);
+    // A click confirms too (harness-scored scene starts at level 0).
+    SceneState c = SceneState::from_name("score");
+    CHECK(c.scene() == Scene::Score);
+    c.set_window(640, 400);
+    mouse_click(c, 5, 5);
+    CHECK(c.scene() == Scene::Game);
+    CHECK(c.level() == 1);
+    // Episode boundary: episode 1's last level (15) has no next -> Title
+    // (the EpisodeEnd screen is slice 3).
+    SceneState e = SceneState::from_name("game");
+    for (int i = 0; i < 15; ++i) {
+        e.notify_level_completed();
+        CHECK(e.scene() == Scene::Score);
+        keydown(e, "return");
+        CHECK(e.scene() == Scene::Game);
+    }
+    CHECK(e.level() == 15);
+    e.notify_level_completed();
+    keydown(e, "return");
+    CHECK(e.scene() == Scene::Title);
+    // The intermission composes: heading + 4 stat rows + prompt, centered.
+    MenuDraw md;
+    SceneState dr = SceneState::from_name("score");
+    dr.set_window(640, 400);
+    build_menu(dr, 640, 400, md);
+    CHECK(md.count == 6);
+    check_text_runs(md);
+    check_centered(md, 640);
+}
+
 }  // namespace
 
 // ------------------------------------------------------------ registration
@@ -622,6 +674,7 @@ static Register r_opa("options_via_pause", test_options_via_pause);
 static Register r_omp("options_mouse", test_options_mouse);
 static Register r_stub("game_stub_and_hooks", test_game_stub_and_hooks);
 static Register r_death("death_flow", test_death_flow);
+static Register r_score("score_flow", test_score_flow);
 
 // --------------------------------------------------------------------- WS7b
 // The status-bar compositor (src/render/hud.cpp): synthetic tiles for the

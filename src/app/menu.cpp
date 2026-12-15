@@ -379,6 +379,26 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                      "ESC = QUIT TO TITLE", 0u);
         break;
     }
+    case Scene::Score: {
+        // WS8 slice 2: level-end intermission. 1992's intermission (WL_INTER.C,
+        // not in the idsrc mirror) tallies the level; the plan's score screen
+        // is "time, gold, secrets, score" — the port tracks no time, so this
+        // shows the tracked tally (kills/treasure/secrets) + the run score.
+        char buf[64];
+        add_centered(out, w, static_cast<float>(h / 2 - 100), 2.0f,
+                     "LEVEL COMPLETE", kMenuAccent);
+        std::snprintf(buf, sizeof(buf), "KILLS    %d", s.stat_kills());
+        add_centered(out, w, static_cast<float>(h / 2 - 40), 1.0f, buf, 0u);
+        std::snprintf(buf, sizeof(buf), "TREASURE %d", s.stat_treasures());
+        add_centered(out, w, static_cast<float>(h / 2 - 16), 1.0f, buf, 0u);
+        std::snprintf(buf, sizeof(buf), "SECRETS  %d", s.stat_secrets());
+        add_centered(out, w, static_cast<float>(h / 2 + 8), 1.0f, buf, 0u);
+        std::snprintf(buf, sizeof(buf), "SCORE    %d", s.stat_score());
+        add_centered(out, w, static_cast<float>(h / 2 + 32), 1.0f, buf, 0u);
+        add_centered(out, w, static_cast<float>(h - 40), 1.0f,
+                     "PRESS ENTER TO CONTINUE", 0u);
+        break;
+    }
     case Scene::Game:
         // No 2D elements: the app renders the 3D frame.
         break;

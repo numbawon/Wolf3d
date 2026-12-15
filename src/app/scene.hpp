@@ -29,7 +29,16 @@
 
 namespace w3d::app {
 
-enum class Scene { Title, NewGame, LevelIntro, Game, Pause, Options, Death };
+enum class Scene {
+    Title,
+    NewGame,
+    LevelIntro,
+    Game,
+    Pause,
+    Options,
+    Death,
+    Score  // WS8 slice 2: level-end intermission (stats -> next level)
+};
 
 // One discrete input event.
 struct InputEvent {
@@ -83,6 +92,17 @@ class SceneState {
     // 1992 goes to high scores/menu; slice 1 routes to Title. Not an input
     // transition, so the app calls it directly.
     void notify_game_over();
+    // WS8 slice 2: the sim reported level_completed() -> the intermission.
+    // The app also feeds the just-finished level's stats (set_level_stats)
+    // for the Score screen to draw; confirm advances to the next level (the
+    // app's ensure_sim reloads it) or, on the episode's last level, to Title
+    // (the EpisodeEnd screen is WS8 slice 3).
+    void notify_level_completed();
+    void set_level_stats(int kills, int treasures, int secrets, int score);
+    [[nodiscard]] int stat_kills() const { return stat_kills_; }
+    [[nodiscard]] int stat_treasures() const { return stat_treasures_; }
+    [[nodiscard]] int stat_secrets() const { return stat_secrets_; }
+    [[nodiscard]] int stat_score() const { return stat_score_; }
     // Options screen state (tab 0=Video 1=Audio 2=Controls 3=Gameplay).
     [[nodiscard]] int opt_tab() const { return opt_tab_; }
     [[nodiscard]] int opt_sel() const { return opt_sel_; }
@@ -121,6 +141,11 @@ class SceneState {
     int level_ = 0;     // level for LevelIntro / Game
     bool quit_ = false;
     bool level_restart_ = false;  // WS8: Death scene restart confirmed
+    // WS8 slice 2: the finished level's stats for the Score screen.
+    int stat_kills_ = 0;
+    int stat_treasures_ = 0;
+    int stat_secrets_ = 0;
+    int stat_score_ = 0;
     int win_w_ = 640, win_h_ = 400;
 
     // WS4 settings state.

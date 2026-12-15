@@ -74,6 +74,24 @@ void SceneState::notify_game_over() {
     scene_ = Scene::Title;
 }
 
+void SceneState::notify_level_completed() {
+    // 1992 ex_completed: the play loop ends on the elevator; the app flips
+    // to the intermission. Only the Game scene can complete into it.
+    if (scene_ != Scene::Game)
+        return;
+    sel_ = 0;
+    hover_ = -1;
+    scene_ = Scene::Score;
+}
+
+void SceneState::set_level_stats(int kills, int treasures, int secrets,
+                                 int score) {
+    stat_kills_ = kills;
+    stat_treasures_ = treasures;
+    stat_secrets_ = secrets;
+    stat_score_ = score;
+}
+
 void SceneState::open_options_from(Scene from) {
     opt_return_ = from;
     opt_tab_ = 0;
@@ -391,6 +409,28 @@ void SceneState::on_input(const InputEvent& ev) {
                 scene_ = Scene::Game;
             }
             break;
+
+        case Scene::Score: {
+            // WS8 slice 2: level-end intermission. Confirm advances to the
+            // next level — level_ changes, so the app's ensure_sim reloads the
+            // sim for it (carrying run+player). On the episode's last level
+            // there is no next level: route to Title (the EpisodeEnd screen is
+            // WS8 slice 3). 1992's intermission is keyboard/click driven too.
+            const bool confirm = ev.kind == InputEvent::MouseClick ||
+                                 (ev.kind == InputEvent::KeyDown &&
+                                  same(ev.key, "return"));
+            if (confirm) {
+                const Episode& ep = kEpisodes[episode_];
+                const int next = level_ + 1;
+                if (next < ep.first_level + ep.count) {
+                    level_ = next;
+                    scene_ = Scene::Game;
+                } else {
+                    scene_ = Scene::Title;
+                }
+            }
+            break;
+        }
     }
 }
 
@@ -411,6 +451,12 @@ SceneState SceneState::from_name(const std::string& name) {
     } else if (name == "death") {
         // WS8 slice 1: death-screen menu-shot evidence.
         s.scene_ = Scene::Death;
+    } else if (name == "score") {
+        // WS8 slice 2: intermission menu-shot evidence (sample stats).
+        s.scene_ = Scene::Score;
+        s.episode_ = 0;
+        s.level_ = kEpisodes[0].first_level;
+        s.set_level_stats(12, 5, 2, 34500);
     } else if (name.rfind("options", 0) == 0) {
         // Harness hook: "options" or "options:<tab 0-3>" (menu-shot
         // evidence per tab).
