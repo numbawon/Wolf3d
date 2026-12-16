@@ -127,8 +127,11 @@ class SceneState {
     [[nodiscard]] int opt_hover() const { return opt_hover_; }
     [[nodiscard]] int opt_tab_hover() const { return opt_tab_hover_; }
     [[nodiscard]] Scene opt_return() const { return opt_return_; }
+    // WS9 inc 2: the action index being captured on the Controls tab
+    // (0..11 = kBindingActions), -1 = not capturing.
+    [[nodiscard]] int rebind_action() const { return rebind_action_; }
     // Rows per options tab (must match menu.cpp's row composition).
-    static constexpr int kOptTabRows[4] = {4, 5, 1, 2};
+    static constexpr int kOptTabRows[4] = {4, 5, 13, 2};
 
     // Navigate the episode list (wraps). `i` is clamped to range.
     void move_selection(int delta);
@@ -151,6 +154,9 @@ class SceneState {
     void switch_opt_tab(int t);
     void cycle_option(int dir);
     void open_options_from(Scene from);
+    // WS9 inc 2: consume one captured key (escape cancels, modifier-only
+    // is rejected, anything else binds unless it conflicts).
+    void handle_rebind_key(const std::string& key);
 
     Scene scene_ = Scene::Title;
     int sel_ = 0;       // selected item (Title / NewGame / Pause menus)
@@ -182,6 +188,8 @@ class SceneState {
     int opt_hover_ = -1;
     int opt_tab_hover_ = -1;
     Scene opt_return_ = Scene::Title;
+    // WS9 inc 2: Controls-tab capture state (action index, -1 = idle).
+    int rebind_action_ = -1;
 };
 
 }  // namespace w3d::app

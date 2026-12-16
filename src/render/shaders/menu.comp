@@ -40,7 +40,7 @@ layout(set = 0, binding = 0) buffer Menu {
     uint height;
     uint count;
     uint pad;
-    Element els[16];
+    Element els[20];  // mirrors app/menu.hpp kMaxMenuElements (MenuDraw)
     uint palette[6];  // bg, item, selected, text, text_sel, accent (RGBA)
 };
 

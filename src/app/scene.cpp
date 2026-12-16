@@ -16,6 +16,43 @@ bool same(const std::string& a, const char* b) { return a == b; }
 // Decision 1 — the original "press any key" is retired).
 constexpr int kTitleItems = 4;  // New Game / High Scores / Options / Quit
 constexpr int kPauseItems = 3;  // Resume / Options / Quit to Title
+
+// WS9 inc 2 (rebind capture): modifier-only presses are rejected (plan
+// 4.4); SDL3 reports them capitalized, the machine locks to lower.
+bool is_modifier_key(const std::string& lower) {
+    return lower == "shift" || lower == "right shift" ||
+           lower == "left shift" || lower == "ctrl" || lower == "left ctrl" ||
+           lower == "right ctrl" || lower == "alt" || lower == "left alt" ||
+           lower == "right alt" || lower == "super" || lower == "left super" ||
+           lower == "right super" || lower == "meta" || lower == "left meta" ||
+           lower == "right meta" || lower == "gui" || lower == "left gui" ||
+           lower == "right gui";
+}
+// Title-case each word back to the SDL3 report form ("f" -> "F",
+// "left ctrl" -> "Left Ctrl") so stored keys match kDefaultBindingKeys.
+std::string display_key(const std::string& lower) {
+    std::string r = lower;
+    bool word_start = true;
+    for (char& c : r) {
+        if (word_start && c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+        word_start = (c == ' ');
+    }
+    return r;
+}
+std::string lower_copy(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+// The 11 binding fields in kBindingActions order (config.hpp schema).
+std::string Bindings::* const kBindingSlots[11] = {
+    &Bindings::forward,       &Bindings::back,     &Bindings::turn_left,
+    &Bindings::turn_right,    &Bindings::strafe_left, &Bindings::strafe_right,
+    &Bindings::fire,          &Bindings::activate, &Bindings::pause,
+    &Bindings::screenshot,    &Bindings::fullscreen};
+std::string& binding_slot(Bindings& b, int a) { return b.*kBindingSlots[a]; }
 }  // namespace
 
 void SceneState::set_window(int w, int h) {
@@ -117,12 +154,41 @@ void SceneState::confirm_high_score_name() {
     hs_mode_ = HighScoreMode::View;
 }
 
+void SceneState::handle_rebind_key(const std::string& key) {
+    if (same(key, "escape")) {
+        rebind_action_ = -1;  // cancel; the old binding stays
+        return;
+    }
+    if (is_modifier_key(key))
+        return;  // modifier-only press: rejected, stay in capture
+    const std::string nk = display_key(key);
+    const std::string nkl = lower_copy(nk);
+    // Conflict: the key already occupies another action's EFFECTIVE key
+    // (override if set, else the built-in primary) -> keep the old binding
+    // and leave capture (plan 4.4 conflict rejection).
+    for (int a = 0; a < 11; ++a) {
+        if (a == rebind_action_)
+            continue;
+        const std::string& ov = binding_slot(cfg_.controls.bindings, a);
+        const std::string eff =
+            ov.empty() ? std::string(kDefaultBindingKeys[a]) : ov;
+        if (lower_copy(eff) == nkl) {
+            rebind_action_ = -1;
+            return;
+        }
+    }
+    binding_slot(cfg_.controls.bindings, rebind_action_) = nk;
+    cfg_dirty_ = true;
+    rebind_action_ = -1;
+}
+
 void SceneState::open_options_from(Scene from) {
     opt_return_ = from;
     opt_tab_ = 0;
     opt_sel_ = 0;
     opt_hover_ = -1;
     opt_tab_hover_ = -1;
+    rebind_action_ = -1;
     scene_ = Scene::Options;
 }
 
@@ -135,6 +201,7 @@ void SceneState::switch_opt_tab(int t) {
     opt_sel_ = std::min(opt_sel_, kOptTabRows[t] - 1);
     opt_hover_ = -1;
     opt_tab_hover_ = -1;
+    rebind_action_ = -1;  // a tab switch abandons any capture
 }
 
 // Cycle the value of the selected options row (wraps at the ends). The
@@ -187,7 +254,7 @@ void SceneState::cycle_option(int dir) {
                     break;  // OUTPUT DEVICE: single entry until WS5
             }
             break;
-        case 2:  // Controls: sensitivity only (live; bindings are WS9)
+        case 2:  // Controls: sensitivity; action rows begin capture; reset
             if (opt_sel_ == 0) {
                 // 10 UI steps: 0.5 .. 5.0 (the config range itself is
                 // 0.1 .. 10.0, so a hand-edited value keeps working).
@@ -200,6 +267,13 @@ void SceneState::cycle_option(int dir) {
                 if (idx < 1)
                     idx = 10;
                 cfg_.controls.mouse_sensitivity = 0.5 * idx;
+                cfg_dirty_ = true;
+            } else if (opt_sel_ >= 1 && opt_sel_ <= 11) {
+                // WS9 inc 2: activating an action row begins key capture.
+                rebind_action_ = opt_sel_ - 1;
+            } else {
+                // RESET BINDINGS: drop every override (back to built-in).
+                cfg_.controls.bindings = Bindings{};
                 cfg_dirty_ = true;
             }
             break;
@@ -408,6 +482,11 @@ void SceneState::on_input(const InputEvent& ev) {
 
         case Scene::Options:
             if (ev.kind == InputEvent::KeyDown) {
+                if (rebind_action_ >= 0) {
+                    // WS9 inc 2: capture state consumes every key.
+                    handle_rebind_key(ev.key);
+                    break;
+                }
                 if (same(ev.key, "escape")) {
                     scene_ = opt_return_;
                     sel_ = 0;  // both return scenes restart at the top item
@@ -436,12 +515,14 @@ void SceneState::on_input(const InputEvent& ev) {
                 }
             } else if (ev.kind == InputEvent::MouseMove) {
                 OptionsLayout lay;
-                layout_options(win_w_, win_h_, lay);
+                layout_options(win_w_, win_h_, kOptTabRows[opt_tab_], lay);
                 opt_tab_hover_ = hit_options_tab(lay, ev.mx, ev.my);
                 opt_hover_ = hit_options_row(lay, ev.mx, ev.my);
             } else if (ev.kind == InputEvent::MouseClick) {
+                if (rebind_action_ >= 0)
+                    break;  // clicks are ignored while capturing
                 OptionsLayout lay;
-                layout_options(win_w_, win_h_, lay);
+                layout_options(win_w_, win_h_, kOptTabRows[opt_tab_], lay);
                 const int tab = hit_options_tab(lay, ev.mx, ev.my);
                 if (tab >= 0) {
                     switch_opt_tab(tab);
@@ -532,6 +613,14 @@ SceneState SceneState::from_name(const std::string& name) {
         // WS8 slice 3: the table view (loads from the default path).
         s.scene_ = Scene::HighScore;
         s.enter_high_score(SceneState::HighScoreMode::View);
+    } else if (name == "rebind") {
+        // WS9 inc 2: Controls-tab capture-state menu-shot evidence
+        // (capturing the first action, FORWARD).
+        s.scene_ = Scene::Options;
+        s.opt_return_ = Scene::Title;
+        s.opt_tab_ = 2;
+        s.opt_sel_ = 1;
+        s.rebind_action_ = 0;
     } else if (name.rfind("options", 0) == 0) {
         // Harness hook: "options" or "options:<tab 0-3>" (menu-shot
         // evidence per tab).

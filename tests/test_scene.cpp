@@ -340,10 +340,14 @@ void test_options_flow() {
     CHECK(s.take_config_dirty() == false);  // the device row edited nothing
     CHECK(s.cfg().audio.device_id.empty());
 
-    // Controls tab: selection clamps; sensitivity cycles in 0.5 steps.
+    // Controls tab: 13 rows (sensitivity + 11 rebind actions + reset); the
+    // row index is preserved on switch; sensitivity cycles in 0.5 steps.
     keydown(s, "3");
     CHECK(s.opt_tab() == 2);
-    CHECK(s.opt_sel() == 0);  // clamped from row 4
+    CHECK(s.opt_sel() == 4);  // 13 rows: row 4 stays valid (no clamp)
+    for (int i = 0; i < 4; ++i)
+        keydown(s, "up");  // walk back to row 0 (sensitivity)
+    CHECK(s.opt_sel() == 0);
     keydown(s, "right");
     CHECK(s.cfg().controls.mouse_sensitivity == 1.5);
     keydown(s, "left");
@@ -396,7 +400,7 @@ void test_options_mouse() {
     keydown(s, "down");
     keydown(s, "return");
     OptionsLayout lay;
-    layout_options(640, 400, lay);
+    layout_options(640, 400, 5, lay);
     // Hit-testing sanity: each tab and row picks itself, empty space -1.
     for (int i = 0; i < 4; ++i)
         CHECK(hit_options_tab(lay, lay.tabs[i].x + 1, lay.tabs[i].y + 1) == i);
@@ -742,7 +746,70 @@ static void test_highscores_flow() {
     std::filesystem::remove(path);
 }
 
+void test_rebind_capture() {
+    // WS9 inc 2: the Controls-tab capture UI (plan 4.4): action list,
+    // press-a-key capture, modifier-only reject, conflict keep-old, Esc
+    // cancel, reset-to-defaults, dirty-on-change.
+    SceneState s = SceneState::from_name("options:2");
+    CHECK(s.scene() == Scene::Options);
+    CHECK(s.opt_tab() == 2);
+    CHECK(s.rebind_action() == -1);
+    // Row 1 = FORWARD; activating it (right) begins capture.
+    keydown(s, "down");
+    CHECK(s.opt_sel() == 1);
+    keydown(s, "right");
+    CHECK(s.rebind_action() == 0);  // capturing FORWARD
+    // A modifier-only press is rejected (stay capturing, nothing bound).
+    keydown(s, "left shift");
+    CHECK(s.rebind_action() == 0);
+    CHECK(s.cfg().controls.bindings.forward.empty());
+    // A plain key binds (display-cased) and marks the config dirty.
+    keydown(s, "g");
+    CHECK(s.rebind_action() == -1);
+    CHECK(s.cfg().controls.bindings.forward == "G");
+    CHECK(s.take_config_dirty() == true);
+    // Conflict: binding BACK to the key now effective for FORWARD ("G") is
+    // rejected and keeps the old (empty) binding.
+    keydown(s, "down");   // sel 2 = BACK
+    keydown(s, "right");  // begin capture on BACK
+    CHECK(s.rebind_action() == 1);
+    keydown(s, "g");      // conflicts with FORWARD's G
+    CHECK(s.rebind_action() == -1);
+    CHECK(s.cfg().controls.bindings.back.empty());
+    // Escape cancels capture; a second Escape closes Options.
+    SceneState e = SceneState::from_name("options:2");
+    keydown(e, "down");
+    keydown(e, "right");
+    CHECK(e.rebind_action() == 0);
+    keydown(e, "escape");
+    CHECK(e.rebind_action() == -1);
+    CHECK(e.cfg().controls.bindings.forward.empty());
+    keydown(e, "escape");
+    CHECK(e.scene() == Scene::Title);
+    // Reset row (12) clears every override.
+    SceneState r = SceneState::from_name("options:2");
+    r.cfg().controls.bindings.forward = "G";
+    for (int i = 0; i < 12; ++i)
+        keydown(r, "down");  // sel 12 = RESET BINDINGS
+    CHECK(r.opt_sel() == 12);
+    keydown(r, "right");
+    CHECK(r.cfg().controls.bindings.forward.empty());
+    CHECK(r.take_config_dirty() == true);
+    // The Controls tab composes heading + 4 tabs + 13 rows + prompt = 19,
+    // in idle and capture state alike.
+    MenuDraw md;
+    SceneState c = SceneState::from_name("options:2");
+    c.set_window(640, 400);
+    build_menu(c, 640, 400, md);
+    CHECK(md.count == 19);
+    SceneState cr = SceneState::from_name("rebind");
+    CHECK(cr.rebind_action() == 0);
+    build_menu(cr, 640, 400, md);
+    CHECK(md.count == 19);
+}
+
 static Register r_title("title_flow", test_title_flow);
+static Register r_rebindcap("rebind_capture", test_rebind_capture);
 static Register r_mrep("menu_repeat", test_menu_repeat);
 static Register r_nav("episode_navigation", test_episode_navigation);
 static Register r_mouse("mouse_flow", test_mouse_flow);

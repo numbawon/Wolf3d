@@ -23,7 +23,7 @@ namespace w3d::app {
 
 class SceneState;  // scene.hpp
 
-inline constexpr int kMaxMenuElements = 16;
+inline constexpr int kMaxMenuElements = 20;
 inline constexpr int kMenuTextLen = 40;  // longest episode name is 38 chars
 
 enum MenuFlags : std::uint32_t {
@@ -55,7 +55,8 @@ enum MenuPalette : int {
     kPalAccent = 5,
 };
 
-// One full menu frame. sizeof == 1320 (std430 SSBO size in menu.comp).
+// One full menu frame. sizeof == 1640 (std430 SSBO size in menu.comp;
+// the shader declares the same Element els[20] bound).
 struct MenuDraw {
     std::uint32_t width;
     std::uint32_t height;
@@ -64,7 +65,7 @@ struct MenuDraw {
     MenuElement els[kMaxMenuElements];
     std::uint8_t palette[24];  // 6 x RGBA, 0..255
 };
-static_assert(sizeof(MenuDraw) == 1320);
+static_assert(sizeof(MenuDraw) == 1640);
 
 // Geometry of one menu item, logical px.
 struct MenuLayout {
@@ -90,13 +91,17 @@ void layout_episode_items(int w, int h,
 [[nodiscard]] int hit_episode_item(const std::array<MenuLayout, 4>& lay,
                                    int mx, int my);
 
-// Options screen (WS4): four tab labels across the top, up to 5 option
-// rows below. Row count per tab is SceneState::kOptTabRows.
+// Options screen (WS4): four tab labels across the top, up to 13 option
+// rows below (the Controls tab carries sensitivity + the 11 rebind
+// actions + reset). Row count per tab is SceneState::kOptTabRows; rows
+// beyond the laid-out count stay zero-sized (never hit-tested).
 struct OptionsLayout {
     MenuLayout tabs[4];
-    MenuLayout rows[5];
+    MenuLayout rows[13];
 };
-void layout_options(int w, int h, OptionsLayout& out);
+// Lays out the tab row plus `rows` option rows (clamped to 13), the block
+// centered so a 5-row tab isn't stranded under a 13-row skeleton.
+void layout_options(int w, int h, int rows, OptionsLayout& out);
 [[nodiscard]] int hit_options_tab(const OptionsLayout& lay, int mx, int my);
 [[nodiscard]] int hit_options_row(const OptionsLayout& lay, int mx, int my);
 

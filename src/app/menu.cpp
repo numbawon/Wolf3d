@@ -124,25 +124,36 @@ int hit_episode_item(const std::array<MenuLayout, 4>& lay, int mx, int my) {
 }
 
 // ---- Options screen layout (WS4) ----
-void layout_options(int w, int h, OptionsLayout& out) {
+void layout_options(int w, int h, int rows, OptionsLayout& out) {
     // Tab label row: four 120x24 boxes, 12 px apart, centered.
     constexpr int kTabW = 120, kTabH = 24, kTabGap = 12;
     const int tab_total = 4 * kTabW + 3 * kTabGap;
     const int tab_x0 = (w - tab_total) / 2;
-    // Option rows: 420x28 boxes, 10 px apart; up to 5 (the Audio tab).
-    constexpr int kRowW = 420, kRowH = 28, kRowGap = 10, kMaxRows = 5;
+    // Option rows: compact uniform boxes so the 13-row Controls tab fits a
+    // 400px window; `rows` of them laid top-down. Slots beyond `rows` stay
+    // zero-sized so the hit test never picks an undrawn row.
+    constexpr int kRowW = 420, kRowH = 19, kRowGap = 3, kRowCap = 13;
+    if (rows < 1)
+        rows = 1;
+    if (rows > kRowCap)
+        rows = kRowCap;
     constexpr int kTabRowGap = 24;  // tabs -> first row
-    const int rows_total = kMaxRows * kRowH + (kMaxRows - 1) * kRowGap;
-    // Vertical block: tabs + gap + rows, centered a little above middle.
-    const int block = kTabH + kTabRowGap + rows_total;
+    // Fixed vertical block (the largest tab, 13 rows) so the tab row never
+    // jumps when switching tabs; rows lay out top-down within it and the
+    // smaller tabs simply leave the lower area empty.
+    const int block = kTabH + kTabRowGap +
+                      (kRowCap * kRowH + (kRowCap - 1) * kRowGap);
     const int tab_y = (h - block) / 2 + 12;
     const int row_x = (w - kRowW) / 2;
     for (int i = 0; i < 4; ++i)
         out.tabs[i] = {tab_x0 + i * (kTabW + kTabGap), tab_y, kTabW, kTabH};
-    for (int i = 0; i < kMaxRows; ++i)
-        out.rows[i] = {row_x, tab_y + kTabH + kTabRowGap +
-                           i * (kRowH + kRowGap),
-                       kRowW, kRowH};
+    for (int i = 0; i < kRowCap; ++i)
+        out.rows[i] = i < rows
+                          ? MenuLayout{row_x,
+                                       tab_y + kTabH + kTabRowGap +
+                                           i * (kRowH + kRowGap),
+                                       kRowW, kRowH}
+                          : MenuLayout{0, 0, 0, 0};
 }
 
 int hit_options_tab(const OptionsLayout& lay, int mx, int my) {
@@ -155,7 +166,8 @@ int hit_options_tab(const OptionsLayout& lay, int mx, int my) {
 }
 
 int hit_options_row(const OptionsLayout& lay, int mx, int my) {
-    for (int i = 0; i < 5; ++i) {
+    // Zero-sized slots (rows beyond the laid-out count) never match.
+    for (int i = 0; i < 13; ++i) {
         if (mx >= lay.rows[i].x && mx < lay.rows[i].x + lay.rows[i].w &&
             my >= lay.rows[i].y && my < lay.rows[i].y + lay.rows[i].h)
             return i;
@@ -169,7 +181,7 @@ int hit_options_row(const OptionsLayout& lay, int mx, int my) {
 // applies on the next launch; the difficulty semantics land in WS7).
 std::string option_row_text(const SceneState& s, int tab, int row) {
     const Config& c = s.cfg();
-    const char* label = "";
+    std::string label;
     std::string value;
     bool pending = false;
     switch (tab) {
@@ -219,13 +231,33 @@ std::string option_row_text(const SceneState& s, int tab, int row) {
                     break;
             }
             break;
-        case 2:  // Controls (sensitivity only; bindings are WS9)
+        case 2:  // Controls: sensitivity + the 11 rebind actions + reset
             if (row == 0) {
                 label = "MOUSE SENSITIVITY";
                 char buf[16];
                 std::snprintf(buf, sizeof(buf), "%.1f",
                               c.controls.mouse_sensitivity);
                 value = buf;
+            } else if (row >= 1 && row <= 11) {
+                // WS9 inc 2: the rebind action list; value = the current
+                // effective key (override if set, else the built-in primary).
+                static const std::string Bindings::* kF[11] = {
+                    &Bindings::forward,       &Bindings::back,
+                    &Bindings::turn_left,     &Bindings::turn_right,
+                    &Bindings::strafe_left,   &Bindings::strafe_right,
+                    &Bindings::fire,          &Bindings::activate,
+                    &Bindings::pause,         &Bindings::screenshot,
+                    &Bindings::fullscreen};
+                const int a = row - 1;
+                const std::string& ov = c.controls.bindings.*kF[a];
+                label = kBindingActions[a];
+                for (char& ch : label)
+                    if (ch >= 'a' && ch <= 'z')
+                        ch = static_cast<char>(ch - 'a' + 'A');
+                value = ov.empty() ? std::string(kDefaultBindingKeys[a]) : ov;
+            } else {
+                label = "RESET BINDINGS";
+                value = "-";
             }
             break;
         case 3:  // Gameplay
@@ -376,7 +408,7 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
         const char* tab_names[4] = {"VIDEO", "AUDIO", "CONTROLS",
                                     "GAMEPLAY"};
         OptionsLayout lay;
-        layout_options(w, h, lay);
+        layout_options(w, h, SceneState::kOptTabRows[s.opt_tab()], lay);
         // Heading above the tab row.
         add_centered(out, w,
                      static_cast<float>(lay.tabs[0].y - 40), 2.0f,
@@ -401,11 +433,14 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                          lay.rows[i].h,
                          option_row_text(s, s.opt_tab(), i).c_str(), flags);
         }
-        add_centered(out, w, static_cast<float>(h - 40), 1.0f,
-                     s.opt_tab() == 1 || s.opt_tab() == 3
-                         ? "PENDING = SAVED, APPLIES LATER"
-                         : "1-4 = TABS   ESC = CLOSE",
-                     0u);
+        const char* prompt = "1-4 = TABS   ESC = CLOSE";
+        if (s.rebind_action() >= 0)
+            prompt = "PRESS A KEY TO BIND   ESC = CANCEL";
+        else if (s.opt_tab() == 2)
+            prompt = "SELECT AN ACTION TO REBIND   1-4 = TABS";
+        else if (s.opt_tab() == 1 || s.opt_tab() == 3)
+            prompt = "PENDING = SAVED, APPLIES LATER";
+        add_centered(out, w, static_cast<float>(h - 16), 1.0f, prompt, 0u);
         break;
     }
     case Scene::Death: {
