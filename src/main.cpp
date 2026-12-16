@@ -56,6 +56,7 @@
 #include "render/renderer.hpp"
 #include "render/window.hpp"
 #include "util/bmp.hpp"
+#include "util/png.hpp"
 #include "w3d/error.hpp"
 #include "w3d/maps.hpp"
 #include "w3d/vga.hpp"
@@ -671,6 +672,30 @@ int main(int argc, char** argv) {
         static_cast<float>(cfg.audio.sfx_volume) / 100.0f);
     audio_dev->setMusicOn(cfg.audio.music_on);
 
+    // WS9: menu audio. The 1992 title/pre-game loop runs StartCPMusic
+    // (INTROSONG); pick that track by its Muse-tag name (intro/title/theme),
+    // falling back to the first track (verify by ear). Menu navigation plays
+    // the 1992 MOVEGUN1SND tick so the menus aren't silent.
+    int intro_track = -1;
+    for (std::size_t i = 0; i < bank.music.size(); ++i) {
+        std::string nm = bank.music[i].name;
+        for (char& c : nm)
+            if (c >= 'a' && c <= 'z')
+                c = static_cast<char>(c - 'a' + 'A');
+        if (nm.find("INTRO") != std::string::npos ||
+            nm.find("TITLE") != std::string::npos ||
+            nm.find("THEME") != std::string::npos) {
+            intro_track = static_cast<int>(i);
+            break;
+        }
+    }
+    if (intro_track < 0 && !bank.music.empty())
+        intro_track = 0;
+    SfxResolver menu_res;
+    menu_res.bank = &bank;
+    menu_res.vswap = &vswap;
+    menu_res.sod = args.sod;
+
     // ---- Window + renderer
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "w3d: SDL_Init failed: %s\n", SDL_GetError());
@@ -960,7 +985,53 @@ int main(int argc, char** argv) {
             // and touch only what moved.
             w3d::app::Config applied = cfg;
             bool cfg_touched = false;
+            // WS9: menu-audio state + the input chokepoint that plays the
+            // 1992 MOVEGUN1SND tick whenever menu navigation or a setting
+            // value moves (the menus were silent before).
+            bool menu_music_armed = false;
+            // WS9 polish: F12 (or the rebound screenshot key) queues a PNG
+            // capture of the internal frame, saved after the next present.
+            bool want_png_shot = false;
+            auto feed_menu = [&](const w3d::app::InputEvent& ie) {
+                const int s0 = scene.selection();
+                const int ot0 = scene.opt_tab();
+                const int os0 = scene.opt_sel();
+                const int rb0 = scene.rebind_action();
+                const w3d::app::Config c0 = scene.cfg();
+                scene.on_input(ie);
+                const bool moved = scene.selection() != s0 ||
+                                   scene.opt_tab() != ot0 ||
+                                   scene.opt_sel() != os0 ||
+                                   scene.rebind_action() != rb0 ||
+                                   !(scene.cfg() == c0);
+                if (moved) {
+                    const auto sp =
+                        menu_res.resolve(w3d::game::kMoveGun1);
+                    if (sp) {
+                        w3d::app::SfxPlay p = *sp;
+                        p.pan = 0.0f;  // menu ticks are non-positional
+                        p.gain = 1.0f;
+                        audio_dev->playSfx(p);
+                    }
+                }
+            };
             while (!quit) {
+                // WS9: pre-game menu music (1992 StartCPMusic(INTROSONG));
+                // the Game scene runs the per-level track set by ensure_sim.
+                {
+                    const bool want_menu_music =
+                        scene.scene() == w3d::app::Scene::Title ||
+                        scene.scene() == w3d::app::Scene::NewGame ||
+                        scene.scene() == w3d::app::Scene::LevelIntro;
+                    if (want_menu_music && !menu_music_armed &&
+                        intro_track >= 0 &&
+                        intro_track <
+                            static_cast<int>(bank.music.size()))
+                        audio_dev->setMusic(
+                            &bank.music[static_cast<std::size_t>(
+                                intro_track)]);
+                    menu_music_armed = want_menu_music;
+                }
                 // SDL events: routed to the scene machine, or to live
                 // input while in the Game scene.
                 bool window_open = true;
@@ -986,6 +1057,20 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         const char* raw = SDL_GetKeyName(ev.key.key);
+                        // F12 (or the rebound screenshot key): queue a PNG
+                        // capture; handled after the next present. App-level,
+                        // so it works in menus and in the Game scene alike.
+                        {
+                            const std::string shot =
+                                cfg.controls.bindings.screenshot.empty()
+                                    ? std::string("F12")
+                                    : cfg.controls.bindings.screenshot;
+                            if (ev.key.key == SDLK_F12 ||
+                                lower_key(raw) == lower_key(shot.c_str())) {
+                                want_png_shot = true;
+                                continue;
+                            }
+                        }
                         if (scene.scene() == w3d::app::Scene::Game) {
                             // Esc routes to the scene machine (Esc ->
                             // Pause); everything else feeds live input.
@@ -993,7 +1078,7 @@ int main(int argc, char** argv) {
                                 w3d::app::InputEvent ie;
                                 ie.kind = w3d::app::InputEvent::KeyDown;
                                 ie.key = "escape";
-                                scene.on_input(ie);
+                                feed_menu(ie);
                             } else {
                                 live.on_key(raw, true);
                             }
@@ -1001,7 +1086,7 @@ int main(int argc, char** argv) {
                             w3d::app::InputEvent ie;
                             ie.kind = w3d::app::InputEvent::KeyDown;
                             ie.key = lower_key(raw);
-                            scene.on_input(ie);
+                            feed_menu(ie);
                         }
                     } else if (ev.type == SDL_EVENT_KEY_UP) {
                         if (scene.scene() == w3d::app::Scene::Game)
@@ -1023,7 +1108,7 @@ int main(int argc, char** argv) {
                                 ie.kind = w3d::app::InputEvent::MouseClick;
                                 ie.mx = static_cast<int>(ev.button.x);
                                 ie.my = static_cast<int>(ev.button.y);
-                                scene.on_input(ie);
+                                feed_menu(ie);
                             }
                         }
                     } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
@@ -1034,7 +1119,7 @@ int main(int argc, char** argv) {
                             ie.kind = w3d::app::InputEvent::MouseMove;
                             ie.mx = static_cast<int>(ev.motion.x);
                             ie.my = static_cast<int>(ev.motion.y);
-                            scene.on_input(ie);
+                            feed_menu(ie);
                         }
                     } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                         // WS7a: releasing the trigger ends the bt_attack
@@ -1075,7 +1160,7 @@ int main(int argc, char** argv) {
                                 w3d::app::InputEvent ie;
                                 ie.kind = w3d::app::InputEvent::KeyDown;
                                 ie.key = "escape";
-                                scene.on_input(ie);
+                                feed_menu(ie);
                             } else {
                                 live.on_gamepad_button(b, true);
                             }
@@ -1084,14 +1169,14 @@ int main(int argc, char** argv) {
                             w3d::app::InputEvent ie;
                             ie.kind = w3d::app::InputEvent::KeyDown;
                             ie.key = "return";
-                            scene.on_input(ie);
+                            feed_menu(ie);
                         } else if (b == w3d::game::gamepad::kEast ||
                                    b == w3d::game::gamepad::kStart) {
                             // Menus: B / Start = back (Esc).
                             w3d::app::InputEvent ie;
                             ie.kind = w3d::app::InputEvent::KeyDown;
                             ie.key = "escape";
-                            scene.on_input(ie);
+                            feed_menu(ie);
                         } else if (b >= w3d::game::gamepad::kDpadUp &&
                                    b <= w3d::game::gamepad::kDpadRight) {
                             // D-pad: tracked for the per-frame menu
@@ -1159,7 +1244,7 @@ int main(int argc, char** argv) {
                                                  w3d::game::gamepad::kDirLeft
                                                  ? "left"
                                                  : "right";
-                        scene.on_input(ie);
+                        feed_menu(ie);
                     }
                 }
 
@@ -1308,6 +1393,39 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr,
                                          "w3d: menu screenshot failed\n");
                             rc = 1;
+                        }
+                    }
+                    // WS9 polish: F12 PNG capture (game frame in Game, the
+                    // presented menu elsewhere) to %APPDATA%\Wolf3DRemake.
+                    if (want_png_shot) {
+                        want_png_shot = false;
+                        std::vector<uint8_t> px;
+                        uint32_t iw = 0, ih = 0;
+                        const bool ok =
+                            scene.scene() == w3d::app::Scene::Game
+                                ? (renderer.internal_size(iw, ih),
+                                   renderer.readback(px))
+                                : renderer.readback_menu(px, iw, ih);
+                        if (ok) {
+                            const char* appdata = std::getenv("APPDATA");
+                            std::filesystem::path dir =
+                                appdata
+                                    ? std::filesystem::path(appdata) /
+                                          "Wolf3DRemake" / "screenshots"
+                                    : std::filesystem::path("screenshots");
+                            std::error_code ec;
+                            std::filesystem::create_directories(dir, ec);
+                            const auto path = dir / ("w3d_" +
+                                                     std::to_string(
+                                                         SDL_GetTicks()) +
+                                                     ".png");
+                            if (w3d::util::write_png(path, iw, ih,
+                                                     px.data()))
+                                std::printf("w3d: saved screenshot %s\n",
+                                            path.string().c_str());
+                            else
+                                std::fprintf(stderr,
+                                             "w3d: screenshot write failed\n");
                         }
                     }
                 } else {

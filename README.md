@@ -88,6 +88,11 @@ for that action; the built-in secondary keys (e.g. `W`/`Z` for forward) stay
 active; an empty override restores the built-in keymap. Overrides persist to
 the config file (`controls.bindings`) and apply live.
 
+**Screenshots** — `F12` (or the rebound screenshot key) saves the current
+frame as a PNG to `%APPDATA%\Wolf3DRemake\screenshots\` (the game frame in
+play, the presented menu elsewhere). The PNG writer is a small built-in
+stored-deflate encoder (`src/util/png.cpp`), so no image dependency.
+
 **Gamepad** (standard mapping, Phase 5 — Steam Deck works out of the box
 via SDL's gamepad database):
 
