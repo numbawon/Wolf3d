@@ -124,25 +124,36 @@ int hit_episode_item(const std::array<MenuLayout, 4>& lay, int mx, int my) {
 }
 
 // ---- Options screen layout (WS4) ----
-void layout_options(int w, int h, OptionsLayout& out) {
+void layout_options(int w, int h, int rows, OptionsLayout& out) {
     // Tab label row: four 120x24 boxes, 12 px apart, centered.
     constexpr int kTabW = 120, kTabH = 24, kTabGap = 12;
     const int tab_total = 4 * kTabW + 3 * kTabGap;
     const int tab_x0 = (w - tab_total) / 2;
-    // Option rows: 420x28 boxes, 10 px apart; up to 5 (the Audio tab).
-    constexpr int kRowW = 420, kRowH = 28, kRowGap = 10, kMaxRows = 5;
+    // Option rows: compact uniform boxes so the 13-row Controls tab fits a
+    // 400px window; `rows` of them laid top-down. Slots beyond `rows` stay
+    // zero-sized so the hit test never picks an undrawn row.
+    constexpr int kRowW = 420, kRowH = 19, kRowGap = 3, kRowCap = 13;
+    if (rows < 1)
+        rows = 1;
+    if (rows > kRowCap)
+        rows = kRowCap;
     constexpr int kTabRowGap = 24;  // tabs -> first row
-    const int rows_total = kMaxRows * kRowH + (kMaxRows - 1) * kRowGap;
-    // Vertical block: tabs + gap + rows, centered a little above middle.
-    const int block = kTabH + kTabRowGap + rows_total;
+    // Fixed vertical block (the largest tab, 13 rows) so the tab row never
+    // jumps when switching tabs; rows lay out top-down within it and the
+    // smaller tabs simply leave the lower area empty.
+    const int block = kTabH + kTabRowGap +
+                      (kRowCap * kRowH + (kRowCap - 1) * kRowGap);
     const int tab_y = (h - block) / 2 + 12;
     const int row_x = (w - kRowW) / 2;
     for (int i = 0; i < 4; ++i)
         out.tabs[i] = {tab_x0 + i * (kTabW + kTabGap), tab_y, kTabW, kTabH};
-    for (int i = 0; i < kMaxRows; ++i)
-        out.rows[i] = {row_x, tab_y + kTabH + kTabRowGap +
-                           i * (kRowH + kRowGap),
-                       kRowW, kRowH};
+    for (int i = 0; i < kRowCap; ++i)
+        out.rows[i] = i < rows
+                          ? MenuLayout{row_x,
+                                       tab_y + kTabH + kTabRowGap +
+                                           i * (kRowH + kRowGap),
+                                       kRowW, kRowH}
+                          : MenuLayout{0, 0, 0, 0};
 }
 
 int hit_options_tab(const OptionsLayout& lay, int mx, int my) {
@@ -155,7 +166,8 @@ int hit_options_tab(const OptionsLayout& lay, int mx, int my) {
 }
 
 int hit_options_row(const OptionsLayout& lay, int mx, int my) {
-    for (int i = 0; i < 5; ++i) {
+    // Zero-sized slots (rows beyond the laid-out count) never match.
+    for (int i = 0; i < 13; ++i) {
         if (mx >= lay.rows[i].x && mx < lay.rows[i].x + lay.rows[i].w &&
             my >= lay.rows[i].y && my < lay.rows[i].y + lay.rows[i].h)
             return i;
@@ -169,7 +181,7 @@ int hit_options_row(const OptionsLayout& lay, int mx, int my) {
 // applies on the next launch; the difficulty semantics land in WS7).
 std::string option_row_text(const SceneState& s, int tab, int row) {
     const Config& c = s.cfg();
-    const char* label = "";
+    std::string label;
     std::string value;
     bool pending = false;
     switch (tab) {
@@ -219,13 +231,33 @@ std::string option_row_text(const SceneState& s, int tab, int row) {
                     break;
             }
             break;
-        case 2:  // Controls (sensitivity only; bindings are WS9)
+        case 2:  // Controls: sensitivity + the 11 rebind actions + reset
             if (row == 0) {
                 label = "MOUSE SENSITIVITY";
                 char buf[16];
                 std::snprintf(buf, sizeof(buf), "%.1f",
                               c.controls.mouse_sensitivity);
                 value = buf;
+            } else if (row >= 1 && row <= 11) {
+                // WS9 inc 2: the rebind action list; value = the current
+                // effective key (override if set, else the built-in primary).
+                static const std::string Bindings::* kF[11] = {
+                    &Bindings::forward,       &Bindings::back,
+                    &Bindings::turn_left,     &Bindings::turn_right,
+                    &Bindings::strafe_left,   &Bindings::strafe_right,
+                    &Bindings::fire,          &Bindings::activate,
+                    &Bindings::pause,         &Bindings::screenshot,
+                    &Bindings::fullscreen};
+                const int a = row - 1;
+                const std::string& ov = c.controls.bindings.*kF[a];
+                label = kBindingActions[a];
+                for (char& ch : label)
+                    if (ch >= 'a' && ch <= 'z')
+                        ch = static_cast<char>(ch - 'a' + 'A');
+                value = ov.empty() ? std::string(kDefaultBindingKeys[a]) : ov;
+            } else {
+                label = "RESET BINDINGS";
+                value = "-";
             }
             break;
         case 3:  // Gameplay
@@ -263,10 +295,10 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                      "WOLFENSTEIN 3D", kMenuAccent);
         add_centered(out, w, static_cast<float>(h / 2 - 56), 1.0f,
                      "A MODERN REMAKE", 0u);
-        const char* items[3] = {"NEW GAME", "OPTIONS", "QUIT"};
+        const char* items[4] = {"NEW GAME", "HIGH SCORES", "OPTIONS", "QUIT"};
         std::array<MenuLayout, 4> lay;
-        layout_v_items(w, h, 3, 40, lay);
-        for (int i = 0; i < 3; ++i) {
+        layout_v_items(w, h, 4, 40, lay);
+        for (int i = 0; i < 4; ++i) {
             std::uint32_t flags = 0;
             if (i == s.selection())
                 flags |= kMenuSelected;
@@ -309,6 +341,49 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                      "PRESS ANY KEY TO BEGIN", 0u);
         break;
     }
+    case Scene::EpisodeEnd: {
+        // WS8 slice 3: episode-total screen (plan: "episode-end screen
+        // (total score)"; the 1992 original shows its episode end card in
+        // the internal resolution — full-res modern per Decision 1).
+        add_centered(out, w, static_cast<float>(h / 2 - 88), 3.0f,
+                     "EPISODE COMPLETE", kMenuAccent);
+        add_centered(out, w, static_cast<float>(h / 2 - 40), 1.0f,
+                     SceneState::kEpisodes[s.episode()].name, 0u);
+        char stats[64];
+        std::snprintf(stats, sizeof(stats), "KILLS %d   TREASURES %d   SECRETS %d",
+                      s.stat_kills(), s.stat_treasures(), s.stat_secrets());
+        add_centered(out, w, static_cast<float>(h / 2 + 8), 1.0f, stats, 0u);
+        std::snprintf(stats, sizeof(stats), "TOTAL SCORE %d", s.stat_score());
+        add_centered(out, w, static_cast<float>(h / 2 + 44), 2.0f, stats,
+                      kMenuAccent);
+        add_centered(out, w, static_cast<float>(h - 40), 1.0f,
+                     "PRESS ANY KEY FOR THE HIGH SCORE TABLE", 0u);
+        break;
+    }
+    case Scene::HighScore: {
+        add_centered(out, w, static_cast<float>(h / 2 - 152), 2.0f,
+                     "HIGH SCORES", kMenuAccent);
+        const auto& hs = s.high_scores();
+        float y = static_cast<float>(h / 2 - 112);
+        for (int i = 0; i < 10; ++i) {
+            const auto& e = hs.entries[static_cast<std::size_t>(i)];
+            char row[48];
+            std::snprintf(row, sizeof(row), "%2d.  %-8s %8d", i + 1,
+                          e.name.empty() ? "---" : e.name.c_str(), e.score);
+            add_centered(out, w, y, 1.0f, row, 0u);
+            y += 22.0f;
+        }
+        if (s.high_score_mode() == SceneState::HighScoreMode::EnterName) {
+            char prompt[32];
+            std::snprintf(prompt, sizeof(prompt), "ENTER NAME: %s_",
+                          s.high_score_name().c_str());
+            add_centered(out, w, y + 12.0f, 1.0f, prompt, kMenuAccent);
+            add_centered(out, w, y + 36.0f, 1.0f, "TYPE, ENTER = OK", 0u);
+        } else {
+            add_centered(out, w, y + 12.0f, 1.0f, "PRESS ANY KEY", 0u);
+        }
+        break;
+    }
     case Scene::Pause: {
         add_centered(out, w,
                      static_cast<float>((h - (3 * 32 + 2 * 12)) / 2 - 52),
@@ -333,7 +408,7 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
         const char* tab_names[4] = {"VIDEO", "AUDIO", "CONTROLS",
                                     "GAMEPLAY"};
         OptionsLayout lay;
-        layout_options(w, h, lay);
+        layout_options(w, h, SceneState::kOptTabRows[s.opt_tab()], lay);
         // Heading above the tab row.
         add_centered(out, w,
                      static_cast<float>(lay.tabs[0].y - 40), 2.0f,
@@ -358,11 +433,48 @@ void build_menu(const SceneState& s, int w, int h, MenuDraw& out) {
                          lay.rows[i].h,
                          option_row_text(s, s.opt_tab(), i).c_str(), flags);
         }
+        const char* prompt = "1-4 = TABS   ESC = CLOSE";
+        if (s.rebind_action() >= 0)
+            prompt = "PRESS A KEY TO BIND   ESC = CANCEL";
+        else if (s.opt_tab() == 2)
+            prompt = "SELECT AN ACTION TO REBIND   1-4 = TABS";
+        else if (s.opt_tab() == 1 || s.opt_tab() == 3)
+            prompt = "PENDING = SAVED, APPLIES LATER";
+        add_centered(out, w, static_cast<float>(h - 16), 1.0f, prompt, 0u);
+        break;
+    }
+    case Scene::Death: {
+        // WS8 slice 1: death screen. 1992's Died() is a rotate-to-face-the-
+        // killer + fade-to-red animation that auto-restarts while lives
+        // remain (game-over -> high scores when they run out); this text
+        // screen + prompt is the port's interactive stand-in. The animation,
+        // red palette, and lives/game-over are fidelity follow-ups.
+        add_centered(out, w, static_cast<float>(h / 2 - 56), 3.0f,
+                     "YOU DIED", kMenuAccent);
+        add_centered(out, w, static_cast<float>(h / 2 + 8), 1.0f,
+                     "PRESS ENTER TO RESTART", 0u);
+        add_centered(out, w, static_cast<float>(h / 2 + 44), 1.0f,
+                     "ESC = QUIT TO TITLE", 0u);
+        break;
+    }
+    case Scene::Score: {
+        // WS8 slice 2: level-end intermission. 1992's intermission (WL_INTER.C,
+        // not in the idsrc mirror) tallies the level; the plan's score screen
+        // is "time, gold, secrets, score" — the port tracks no time, so this
+        // shows the tracked tally (kills/treasure/secrets) + the run score.
+        char buf[64];
+        add_centered(out, w, static_cast<float>(h / 2 - 100), 2.0f,
+                     "LEVEL COMPLETE", kMenuAccent);
+        std::snprintf(buf, sizeof(buf), "KILLS    %d", s.stat_kills());
+        add_centered(out, w, static_cast<float>(h / 2 - 40), 1.0f, buf, 0u);
+        std::snprintf(buf, sizeof(buf), "TREASURE %d", s.stat_treasures());
+        add_centered(out, w, static_cast<float>(h / 2 - 16), 1.0f, buf, 0u);
+        std::snprintf(buf, sizeof(buf), "SECRETS  %d", s.stat_secrets());
+        add_centered(out, w, static_cast<float>(h / 2 + 8), 1.0f, buf, 0u);
+        std::snprintf(buf, sizeof(buf), "SCORE    %d", s.stat_score());
+        add_centered(out, w, static_cast<float>(h / 2 + 32), 1.0f, buf, 0u);
         add_centered(out, w, static_cast<float>(h - 40), 1.0f,
-                     s.opt_tab() == 1 || s.opt_tab() == 3
-                         ? "PENDING = SAVED, APPLIES LATER"
-                         : "1-4 = TABS   ESC = CLOSE",
-                     0u);
+                     "PRESS ENTER TO CONTINUE", 0u);
         break;
     }
     case Scene::Game:

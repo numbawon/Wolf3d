@@ -9,7 +9,9 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -70,27 +72,30 @@ void mouse_click(SceneState& s, int x, int y) {
 }
 
 void test_title_flow() {
-    // The title is a menu (WS4, Decision 1): NEW GAME / OPTIONS / QUIT.
+    // The title is a menu (WS4, Decision 1; WS8 slice 3 adds HIGH
+    // SCORES): NEW GAME / HIGH SCORES / OPTIONS / QUIT.
     SceneState s;
     CHECK(s.scene() == Scene::Title);
     keydown(s, "return");  // item 0 = NEW GAME
     CHECK(s.scene() == Scene::NewGame);
     CHECK(s.selection() == 0);
 
-    // Options item (1).
+    // Options item (2).
     SceneState o;
     keydown(o, "down");
-    CHECK(o.selection() == 1);
+    keydown(o, "down");
+    CHECK(o.selection() == 2);
     keydown(o, "return");
     CHECK(o.scene() == Scene::Options);
     CHECK(o.opt_return() == Scene::Title);
     CHECK(o.opt_tab() == 0);
 
-    // Quit item (2) requests the quit; Esc on the title quits as well.
+    // Quit item (3) requests the quit; Esc on the title quits as well.
     SceneState q;
     keydown(q, "down");
     keydown(q, "down");
-    CHECK(q.selection() == 2);
+    keydown(q, "down");
+    CHECK(q.selection() == 3);
     keydown(q, "return");
     CHECK(q.quit_requested());
     SceneState e;
@@ -101,16 +106,20 @@ void test_title_flow() {
     // Wrap: up from item 0 lands on QUIT.
     SceneState w;
     keydown(w, "up");
-    CHECK(w.selection() == 2);
+    CHECK(w.selection() == 3);
 
     // Mouse: click item 1 -> Options; item 0 -> NewGame; empty space
     // does nothing.
     SceneState c;
     c.set_window(640, 400);
     std::array<MenuLayout, 4> lay;
-    layout_v_items(640, 400, 3, 40, lay);
+    layout_v_items(640, 400, 4, 40, lay);
     mouse_click(c, lay[1].x + 5, lay[1].y + 5);
-    CHECK(c.scene() == Scene::Options);
+    CHECK(c.scene() == Scene::HighScore);  // item 1 = HIGH SCORES
+    SceneState c1;
+    c1.set_window(640, 400);
+    mouse_click(c1, lay[2].x + 5, lay[2].y + 5);
+    CHECK(c1.scene() == Scene::Options);
     SceneState c2;
     c2.set_window(640, 400);
     mouse_click(c2, lay[0].x + 5, lay[0].y + 5);
@@ -229,7 +238,7 @@ void test_menu_layout() {
     build_menu(s, 640, 400, d);
     CHECK(d.width == 640);
     CHECK(d.height == 400);
-    CHECK(d.count == 6);  // title: logo + subtitle + 3 items + footer
+    CHECK(d.count == 7);  // title: logo + subtitle + 4 items + footer
     check_text_runs(d);
     check_centered(d, 640);
 
@@ -256,8 +265,9 @@ void test_menu_layout() {
 }
 
 void test_options_flow() {
-    // Open from the title.
+    // Open from the title (item 2 = OPTIONS).
     SceneState s;
+    keydown(s, "down");
     keydown(s, "down");
     keydown(s, "return");
     CHECK(s.scene() == Scene::Options);
@@ -330,10 +340,14 @@ void test_options_flow() {
     CHECK(s.take_config_dirty() == false);  // the device row edited nothing
     CHECK(s.cfg().audio.device_id.empty());
 
-    // Controls tab: selection clamps; sensitivity cycles in 0.5 steps.
+    // Controls tab: 13 rows (sensitivity + 11 rebind actions + reset); the
+    // row index is preserved on switch; sensitivity cycles in 0.5 steps.
     keydown(s, "3");
     CHECK(s.opt_tab() == 2);
-    CHECK(s.opt_sel() == 0);  // clamped from row 4
+    CHECK(s.opt_sel() == 4);  // 13 rows: row 4 stays valid (no clamp)
+    for (int i = 0; i < 4; ++i)
+        keydown(s, "up");  // walk back to row 0 (sensitivity)
+    CHECK(s.opt_sel() == 0);
     keydown(s, "right");
     CHECK(s.cfg().controls.mouse_sensitivity == 1.5);
     keydown(s, "left");
@@ -383,9 +397,10 @@ void test_options_mouse() {
     SceneState s;
     s.set_window(640, 400);
     keydown(s, "down");
+    keydown(s, "down");
     keydown(s, "return");
     OptionsLayout lay;
-    layout_options(640, 400, lay);
+    layout_options(640, 400, 5, lay);
     // Hit-testing sanity: each tab and row picks itself, empty space -1.
     for (int i = 0; i < 4; ++i)
         CHECK(hit_options_tab(lay, lay.tabs[i].x + 1, lay.tabs[i].y + 1) == i);
@@ -505,7 +520,8 @@ void test_game_stub_and_hooks() {
     cs.set_config(in);
     CHECK(cs.cfg().video.res_scale == 3);
     CHECK(cs.cfg().gameplay.fog == false);
-    keydown(cs, "down");  // Title -> options
+    keydown(cs, "down");  // Title -> (HIGH SCORES) -> options
+    keydown(cs, "down");
     keydown(cs, "return");
     CHECK(cs.scene() == Scene::Options);
     keydown(cs, "4");  // gameplay tab
@@ -514,6 +530,101 @@ void test_game_stub_and_hooks() {
     keydown(cs, "right");  // fog was false -> true
     CHECK(cs.cfg().gameplay.fog == true);
     CHECK(cs.take_config_dirty() == true);
+}
+
+void test_death_flow() {
+    // WS8 slice 1: death screen + restart (1992 ex_died -> Died()). The app
+    // flips Game -> Death when the sim reports player_dead(); confirm
+    // restarts the level, Esc quits to Title.
+    SceneState s = SceneState::from_name("game");
+    CHECK(s.scene() == Scene::Game);
+    s.notify_player_died();
+    CHECK(s.scene() == Scene::Death);
+    // notify only fires from the Game scene (Title is untouched).
+    SceneState t;
+    t.notify_player_died();
+    CHECK(t.scene() == Scene::Title);
+    // The restart request is one-shot, raised by the confirm.
+    CHECK(s.take_level_restart() == false);
+    keydown(s, "return");
+    CHECK(s.scene() == Scene::Game);
+    CHECK(s.take_level_restart() == true);
+    CHECK(s.take_level_restart() == false);  // consumed
+    // Esc quits to Title (the game-over stand-in).
+    SceneState d = SceneState::from_name("death");
+    CHECK(d.scene() == Scene::Death);
+    keydown(d, "escape");
+    CHECK(d.scene() == Scene::Title);
+    // A click also restarts.
+    SceneState d2 = SceneState::from_name("death");
+    d2.set_window(640, 400);
+    mouse_click(d2, 5, 5);
+    CHECK(d2.scene() == Scene::Game);
+    CHECK(d2.take_level_restart() == true);
+    // App-driven game-over routes to Title.
+    SceneState g = SceneState::from_name("death");
+    g.notify_game_over();
+    CHECK(g.scene() == Scene::Title);
+    // The death screen composes: heading + two prompts, all centered.
+    MenuDraw md;
+    SceneState dr = SceneState::from_name("death");
+    dr.set_window(640, 400);
+    build_menu(dr, 640, 400, md);
+    CHECK(md.count == 3);
+    check_text_runs(md);
+    check_centered(md, 640);
+}
+
+void test_score_flow() {
+    // WS8 slice 2: level exit -> intermission -> next level (1992
+    // ex_completed -> LevelCompleted). The app feeds the finished level's
+    // tally; confirm advances (the app reloads via ensure_sim).
+    SceneState s = SceneState::from_name("game");
+    CHECK(s.scene() == Scene::Game);
+    CHECK(s.level() == 0);
+    s.set_level_stats(12, 5, 2, 34500);
+    s.notify_level_completed();
+    CHECK(s.scene() == Scene::Score);
+    CHECK(s.stat_kills() == 12);
+    CHECK(s.stat_treasures() == 5);
+    CHECK(s.stat_secrets() == 2);
+    CHECK(s.stat_score() == 34500);
+    // notify only fires from the Game scene.
+    SceneState t;
+    t.notify_level_completed();
+    CHECK(t.scene() == Scene::Title);
+    // Confirm advances to the next level.
+    keydown(s, "return");
+    CHECK(s.scene() == Scene::Game);
+    CHECK(s.level() == 1);
+    // A click confirms too (harness-scored scene starts at level 0).
+    SceneState c = SceneState::from_name("score");
+    CHECK(c.scene() == Scene::Score);
+    c.set_window(640, 400);
+    mouse_click(c, 5, 5);
+    CHECK(c.scene() == Scene::Game);
+    CHECK(c.level() == 1);
+    // Episode boundary: episode 1's last level (15) has no next -> the
+    // episode-total screen (WS8 slice 3).
+    SceneState e = SceneState::from_name("game");
+    for (int i = 0; i < 15; ++i) {
+        e.notify_level_completed();
+        CHECK(e.scene() == Scene::Score);
+        keydown(e, "return");
+        CHECK(e.scene() == Scene::Game);
+    }
+    CHECK(e.level() == 15);
+    e.notify_level_completed();
+    keydown(e, "return");
+    CHECK(e.scene() == Scene::EpisodeEnd);
+    // The intermission composes: heading + 4 stat rows + prompt, centered.
+    MenuDraw md;
+    SceneState dr = SceneState::from_name("score");
+    dr.set_window(640, 400);
+    build_menu(dr, 640, 400, md);
+    CHECK(md.count == 6);
+    check_text_runs(md);
+    check_centered(md, 640);
 }
 
 }  // namespace
@@ -569,7 +680,136 @@ static void test_menu_repeat() {
     CHECK(t.selection() == 2);
 }
 
+// WS8 slice 3: the title HIGH SCORES item, and the episode-end -> name
+// entry -> persisted table flow (highscores.json beside the config).
+static void test_highscores_flow() {
+    g_current = "highscores_flow";
+    SceneState s;
+    CHECK(s.scene() == Scene::Title);
+    keydown(s, "down");
+    CHECK(s.selection() == 1);
+    keydown(s, "return");
+    CHECK(s.scene() == Scene::HighScore);
+    CHECK(s.high_score_mode() == SceneState::HighScoreMode::View);
+    keydown(s, "return");  // view mode: any key goes back
+    CHECK(s.scene() == Scene::Title);
+
+    const char* tmp = std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "";
+    std::filesystem::path dir =
+        (tmp && *tmp) ? std::filesystem::path(tmp)
+                      : std::filesystem::temp_directory_path();
+    const std::filesystem::path path = dir / "w3d_hs_flow.json";
+    std::filesystem::remove(path);
+
+    // Episode's last level -> EpisodeEnd -> name entry -> saved table.
+    SceneState e = SceneState::from_name("game");
+    e.set_highscores_path(path.string());
+    e.set_level(SceneState::kEpisodes[0].first_level +
+                SceneState::kEpisodes[0].count - 1);
+    e.set_level_stats(12, 5, 2, 34500);
+    e.notify_level_completed();
+    CHECK(e.scene() == Scene::Score);
+    keydown(e, "return");
+    CHECK(e.scene() == Scene::EpisodeEnd);
+    keydown(e, "return");  // 34500 qualifies against an empty table
+    CHECK(e.scene() == Scene::HighScore);
+    CHECK(e.high_score_mode() == SceneState::HighScoreMode::EnterName);
+    keydown(e, "a");
+    keydown(e, "b");
+    CHECK(e.high_score_name() == "ab");
+    keydown(e, "return");  // confirm: insert + save
+    CHECK(e.high_score_mode() == SceneState::HighScoreMode::View);
+    CHECK(e.high_scores().entries[0].score == 34500);
+    CHECK(e.high_scores().entries[0].name == "ab");
+    CHECK(std::filesystem::exists(path));
+
+    // A fresh scene reloads the persisted table on entry.
+    SceneState r;
+    r.set_highscores_path(path.string());
+    keydown(r, "down");
+    keydown(r, "return");
+    CHECK(r.scene() == Scene::HighScore);
+    CHECK(r.high_scores().entries[0].score == 34500);
+
+    // A zero score does not qualify (the table keeps its order).
+    SceneState l = SceneState::from_name("game");
+    l.set_highscores_path(path.string());
+    l.set_level(SceneState::kEpisodes[0].first_level +
+                SceneState::kEpisodes[0].count - 1);
+    l.set_level_stats(0, 0, 0, 0);
+    l.notify_level_completed();
+    keydown(l, "return");
+    CHECK(l.scene() == Scene::EpisodeEnd);
+    keydown(l, "return");
+    CHECK(l.scene() == Scene::HighScore);
+    CHECK(l.high_score_mode() == SceneState::HighScoreMode::View);
+    std::filesystem::remove(path);
+}
+
+void test_rebind_capture() {
+    // WS9 inc 2: the Controls-tab capture UI (plan 4.4): action list,
+    // press-a-key capture, modifier-only reject, conflict keep-old, Esc
+    // cancel, reset-to-defaults, dirty-on-change.
+    SceneState s = SceneState::from_name("options:2");
+    CHECK(s.scene() == Scene::Options);
+    CHECK(s.opt_tab() == 2);
+    CHECK(s.rebind_action() == -1);
+    // Row 1 = FORWARD; activating it (right) begins capture.
+    keydown(s, "down");
+    CHECK(s.opt_sel() == 1);
+    keydown(s, "right");
+    CHECK(s.rebind_action() == 0);  // capturing FORWARD
+    // A modifier-only press is rejected (stay capturing, nothing bound).
+    keydown(s, "left shift");
+    CHECK(s.rebind_action() == 0);
+    CHECK(s.cfg().controls.bindings.forward.empty());
+    // A plain key binds (display-cased) and marks the config dirty.
+    keydown(s, "g");
+    CHECK(s.rebind_action() == -1);
+    CHECK(s.cfg().controls.bindings.forward == "G");
+    CHECK(s.take_config_dirty() == true);
+    // Conflict: binding BACK to the key now effective for FORWARD ("G") is
+    // rejected and keeps the old (empty) binding.
+    keydown(s, "down");   // sel 2 = BACK
+    keydown(s, "right");  // begin capture on BACK
+    CHECK(s.rebind_action() == 1);
+    keydown(s, "g");      // conflicts with FORWARD's G
+    CHECK(s.rebind_action() == -1);
+    CHECK(s.cfg().controls.bindings.back.empty());
+    // Escape cancels capture; a second Escape closes Options.
+    SceneState e = SceneState::from_name("options:2");
+    keydown(e, "down");
+    keydown(e, "right");
+    CHECK(e.rebind_action() == 0);
+    keydown(e, "escape");
+    CHECK(e.rebind_action() == -1);
+    CHECK(e.cfg().controls.bindings.forward.empty());
+    keydown(e, "escape");
+    CHECK(e.scene() == Scene::Title);
+    // Reset row (12) clears every override.
+    SceneState r = SceneState::from_name("options:2");
+    r.cfg().controls.bindings.forward = "G";
+    for (int i = 0; i < 12; ++i)
+        keydown(r, "down");  // sel 12 = RESET BINDINGS
+    CHECK(r.opt_sel() == 12);
+    keydown(r, "right");
+    CHECK(r.cfg().controls.bindings.forward.empty());
+    CHECK(r.take_config_dirty() == true);
+    // The Controls tab composes heading + 4 tabs + 13 rows + prompt = 19,
+    // in idle and capture state alike.
+    MenuDraw md;
+    SceneState c = SceneState::from_name("options:2");
+    c.set_window(640, 400);
+    build_menu(c, 640, 400, md);
+    CHECK(md.count == 19);
+    SceneState cr = SceneState::from_name("rebind");
+    CHECK(cr.rebind_action() == 0);
+    build_menu(cr, 640, 400, md);
+    CHECK(md.count == 19);
+}
+
 static Register r_title("title_flow", test_title_flow);
+static Register r_rebindcap("rebind_capture", test_rebind_capture);
 static Register r_mrep("menu_repeat", test_menu_repeat);
 static Register r_nav("episode_navigation", test_episode_navigation);
 static Register r_mouse("mouse_flow", test_mouse_flow);
@@ -578,6 +818,9 @@ static Register r_opt("options_flow", test_options_flow);
 static Register r_opa("options_via_pause", test_options_via_pause);
 static Register r_omp("options_mouse", test_options_mouse);
 static Register r_stub("game_stub_and_hooks", test_game_stub_and_hooks);
+static Register r_death("death_flow", test_death_flow);
+static Register r_score("score_flow", test_score_flow);
+static Register r_hs("highscores_flow", test_highscores_flow);
 
 // --------------------------------------------------------------------- WS7b
 // The status-bar compositor (src/render/hud.cpp): synthetic tiles for the

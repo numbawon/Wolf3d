@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "game/sim.hpp"
 
@@ -44,12 +45,32 @@ namespace gamepad {
                  kDirLeft = 3, kDirRight = 4;
 }
 
-// SDL3 key name -> held movement mask (0 = not a movement key).
-[[nodiscard]] std::uint8_t movement_key_mask(const char* key);
+// WS9 inc 3: per-action key overrides layered ON TOP of the built-in
+// reference keymap. The 11-action schema lives in app/config.hpp, but
+// w3d_game cannot include app/config.hpp, so this mirrors the eight
+// gameplay actions by name (pause/screenshot/fullscreen are app-level
+// keys, wired in main.cpp). Empty string = no override.
+// Semantics (phase plan 4.4): a set override REPLACES the built-in
+// primary key for that action; the built-in secondary keys (W/Z
+// forward, A left, ...) stay active; clearing the override restores the
+// built-in primary.
+struct KeyOverrides {
+    std::string forward, back, turn_left, turn_right,
+        strafe_left, strafe_right, fire, activate;
+    bool operator==(const KeyOverrides& o) const = default;
+};
+
+// SDL3 key name -> held movement mask (0 = not a movement key). With
+// overrides installed (ov), the override keys win and an overridden
+// action's built-in primary stops working (plan 4.4 layering); its
+// built-in secondaries stay active.
+[[nodiscard]] std::uint8_t movement_key_mask(const char* key,
+                                             const KeyOverrides* ov = nullptr);
 // SDL3 key name on a key-DOWN event -> one-shot: 0 = none, 1 = shoot,
 // 2 = activate, 3..6 = weapon select 1..4 (1992 keys 1..4 -> weapon
 // 0..3, SimInput.selectweapon = value - 3).
-[[nodiscard]] int one_shot_event(const char* key);
+[[nodiscard]] int one_shot_event(const char* key,
+                                 const KeyOverrides* ov = nullptr);
 
 // Live input state: held keys + pending one-shots + accumulated relative
 // mouse x (pixels). take() consumes the one-shots and this tick's mouse
@@ -61,6 +82,10 @@ class LiveInput {
     // setting, live-applied; 1.0 = the original per-pixel behavior).
     void set_sensitivity(double s);
     [[nodiscard]] double sensitivity() const { return sensitivity_; }
+    // WS9 inc 3: per-action key overrides (installed at startup and on
+    // config change; clear_overrides restores the built-in keymap).
+    void set_overrides(const KeyOverrides& o);
+    void clear_overrides();
     void on_mouse(double xrel);
     // Mouse button 1 pressed while the mouse is captured (original: fire).
     void shoot();
@@ -94,6 +119,9 @@ class LiveInput {
     bool fire_held_ = false;  // WS7a: fire button currently held
     double dx_ = 0.0;
     double sensitivity_ = 1.0;
+    // WS9 inc 3: installed per-action overrides (has_ov_ = none installed).
+    KeyOverrides ov_;
+    bool has_ov_ = false;
     // WS6: gamepad state (held-button bitmask + digitalized stick bits).
     std::uint16_t gpad_btn_ = 0;
     std::uint8_t gpad_mov_ = 0;

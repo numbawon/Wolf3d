@@ -17,19 +17,44 @@ std::string lower(const char* s) {
 }
 }  // namespace
 
-std::uint8_t movement_key_mask(const char* key) {
+std::uint8_t movement_key_mask(const char* key, const KeyOverrides* ov) {
     const std::string k = lower(key);
-    if (k == "arrowup" || k == "up" || k == "w" || k == "z")
+    // WS9 inc 3: installed overrides win (plan 4.4 layering).
+    if (ov) {
+        if (!ov->forward.empty() && k == lower(ov->forward.c_str()))
+            return kFwd;
+        if (!ov->back.empty() && k == lower(ov->back.c_str()))
+            return kBwd;
+        if (!ov->turn_left.empty() && k == lower(ov->turn_left.c_str()))
+            return kLeft;
+        if (!ov->turn_right.empty() && k == lower(ov->turn_right.c_str()))
+            return kRight;
+        if (!ov->strafe_left.empty() && k == lower(ov->strafe_left.c_str()))
+            return kStrafeL;
+        if (!ov->strafe_right.empty() && k == lower(ov->strafe_right.c_str()))
+            return kStrafeR;
+    }
+    // Built-in table: an overridden action's PRIMARY stops working (the
+    // override replaces it) while its secondaries stay active.
+    if ((!ov || ov->forward.empty()) && (k == "arrowup" || k == "up"))
         return kFwd;
-    if (k == "arrowdown" || k == "down" || k == "s")
+    if (k == "w" || k == "z")
+        return kFwd;
+    if ((!ov || ov->back.empty()) && (k == "arrowdown" || k == "down"))
         return kBwd;
-    if (k == "arrowleft" || k == "left" || k == "a")
+    if (k == "s")
+        return kBwd;
+    if ((!ov || ov->turn_left.empty()) && (k == "arrowleft" || k == "left"))
         return kLeft;
-    if (k == "arrowright" || k == "right" || k == "d")
+    if (k == "a")
+        return kLeft;
+    if ((!ov || ov->turn_right.empty()) && (k == "arrowright" || k == "right"))
         return kRight;
-    if (k == "q")
+    if (k == "d")
+        return kRight;
+    if ((!ov || ov->strafe_left.empty()) && k == "q")
         return kStrafeL;
-    if (k == "e")
+    if ((!ov || ov->strafe_right.empty()) && k == "e")
         return kStrafeR;
     if (k == "control" || k == "ctrl" || k == "left ctrl" ||
         k == "right ctrl")
@@ -37,11 +62,17 @@ std::uint8_t movement_key_mask(const char* key) {
     return 0;
 }
 
-int one_shot_event(const char* key) {
+int one_shot_event(const char* key, const KeyOverrides* ov) {
     const std::string k = lower(key);
-    if (k == "f")
+    if (ov) {
+        if (!ov->fire.empty() && k == lower(ov->fire.c_str()))
+            return 1;
+        if (!ov->activate.empty() && k == lower(ov->activate.c_str()))
+            return 2;
+    }
+    if ((!ov || ov->fire.empty()) && k == "f")
         return 1;
-    if (k == "space" || k == " ")
+    if ((!ov || ov->activate.empty()) && (k == "space" || k == " "))
         return 2;
     // 1992 keys 1..4 select weapon 0..3 (SimInput.selectweapon).
     if (k.size() == 1 && k[0] >= '1' && k[0] <= '4')
@@ -49,8 +80,19 @@ int one_shot_event(const char* key) {
     return 0;
 }
 
+void LiveInput::set_overrides(const KeyOverrides& o) {
+    ov_ = o;
+    has_ov_ = true;
+}
+
+void LiveInput::clear_overrides() {
+    ov_ = KeyOverrides{};
+    has_ov_ = false;
+}
+
 void LiveInput::on_key(const char* key, bool down) {
-    const std::uint8_t m = movement_key_mask(key);
+    const KeyOverrides* ov = has_ov_ ? &ov_ : nullptr;
+    const std::uint8_t m = movement_key_mask(key, ov);
     if (m) {
         if (down)
             held_ |= m;
@@ -59,7 +101,7 @@ void LiveInput::on_key(const char* key, bool down) {
         return;
     }
     if (down) {
-        const int ev = one_shot_event(key);
+        const int ev = one_shot_event(key, ov);
         if (ev == 1) {
             // 1992 bt_attack: down edge fires once; the HELD state drives
             // MG/chaingun auto-repeat (shoot_held) — both set here.
@@ -70,7 +112,7 @@ void LiveInput::on_key(const char* key, bool down) {
         } else if (ev >= 3) {
             select_ = ev - 3;  // 1992 keys 1..4 -> weapon 0..3
         }
-    } else if (one_shot_event(key) == 1) {
+    } else if (one_shot_event(key, ov) == 1) {
         fire_held_ = false;
     }
 }

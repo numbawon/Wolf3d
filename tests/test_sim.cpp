@@ -2237,6 +2237,55 @@ static void test_input_gamepad() {
     CHECK(d.gamepad_direction() == kDirNone);
 }
 
+static void test_rebind_overrides() {
+    g_current = "rebind_overrides";
+    // WS9 inc 3 / plan 4.4 layering: a set override replaces the built-in
+    // PRIMARY for that action; built-in secondaries stay; clearing restores.
+    w3d::game::KeyOverrides ov;
+    ov.forward = "G";
+    CHECK(movement_key_mask("g", &ov) == kFwd);
+    CHECK(movement_key_mask("G", &ov) == kFwd);  // case-insensitive
+    CHECK(movement_key_mask("w", &ov) == kFwd);  // secondary stays
+    CHECK(movement_key_mask("up", &ov) == 0);    // primary replaced
+    CHECK(movement_key_mask("arrowup", &ov) == 0);
+    // Fire/activate overrides replace their primaries.
+    ov.fire = "X";
+    ov.activate = "Y";
+    CHECK(one_shot_event("x", &ov) == 1);
+    CHECK(one_shot_event("f", &ov) == 0);
+    CHECK(one_shot_event("y", &ov) == 2);
+    CHECK(one_shot_event("space", &ov) == 0);
+    // Weapon select is not an action: unaffected by overrides.
+    CHECK(one_shot_event("1", &ov) == 3);
+    // Strafe has no secondaries: the override replaces the only key.
+    w3d::game::KeyOverrides ov2;
+    ov2.strafe_left = "H";
+    CHECK(movement_key_mask("h", &ov2) == kStrafeL);
+    CHECK(movement_key_mask("q", &ov2) == 0);
+    // Empty overrides == the built-in keymap.
+    w3d::game::KeyOverrides none;
+    CHECK(movement_key_mask("up", &none) == kFwd);
+    CHECK(one_shot_event("f", &none) == 1);
+    // LiveInput honours installed overrides end to end.
+    w3d::game::LiveInput li;
+    li.set_overrides(ov);
+    li.on_key("up", true);
+    SimInput in = li.take();
+    CHECK(in.forward == 0);  // primary replaced -> dead
+    li.on_key("g", true);
+    in = li.take();
+    CHECK(in.forward == 1);  // override works
+    li.on_key("g", false);
+    li.on_key("w", true);
+    in = li.take();
+    CHECK(in.forward == 1);  // secondary stays
+    li.clear_overrides();
+    li.on_key("w", false);
+    li.on_key("up", true);
+    in = li.take();
+    CHECK(in.forward == 1);  // cleared -> built-in restored
+}
+
 static Register r_push("pushwall", test_pushwall);
 static Register r_shoot("shoot_kills", test_shoot_kills);
 static Register r_los("shoot_los_and_ghost", test_shoot_los_and_ghost);
@@ -2245,6 +2294,7 @@ static Register r_coll("collision_wall", test_collision_wall);
 static Register r_kmap("input_keymap", test_input_keymap);
 static Register r_livein("input_live", test_input_live);
 static Register r_gpadin("input_gamepad", test_input_gamepad);
+static Register r_rebind("rebind_overrides", test_rebind_overrides);
 static Register r_walk("walk_all_maps", test_walk_all_maps);
 
 int main() {

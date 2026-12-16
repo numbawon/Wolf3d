@@ -75,6 +75,21 @@ using w3d::game::kRun;
 using w3d::game::kStrafeL;
 using w3d::game::kStrafeR;
 using w3d::game::LiveInput;
+
+// WS9 inc 3: map the persisted bindings overrides onto the input layer's
+// eight gameplay actions (pause/screenshot/fullscreen stay app-level).
+static w3d::game::KeyOverrides overrides_from(const w3d::app::Config& c) {
+    w3d::game::KeyOverrides o;
+    o.forward = c.controls.bindings.forward;
+    o.back = c.controls.bindings.back;
+    o.turn_left = c.controls.bindings.turn_left;
+    o.turn_right = c.controls.bindings.turn_right;
+    o.strafe_left = c.controls.bindings.strafe_left;
+    o.strafe_right = c.controls.bindings.strafe_right;
+    o.fire = c.controls.bindings.fire;
+    o.activate = c.controls.bindings.activate;
+    return o;
+}
 using w3d::game::SimInput;
 using w3d::game::Simulation;
 using w3d::render::Frame;
@@ -452,6 +467,25 @@ struct Script {
             // Second token: event name or range end.
             std::string second;
             is >> second;
+            // "START END shoot" (the documented form): a numeric second
+            // token followed by the shoot keyword holds the trigger over
+            // START..END-1 with a down edge at START.
+            {
+                std::string third;
+                bool second_numeric = !second.empty();
+                for (char c : second)
+                    if (c < '0' || c > '9')
+                        second_numeric = false;
+                if (second_numeric && (is >> third) && third == "shoot") {
+                    long end = std::stol(second);
+                    if (end > static_cast<long>(ticks))
+                        end = static_cast<long>(ticks);
+                    shoot[static_cast<std::size_t>(start)] = true;
+                    for (long t = start; t < end; ++t)
+                        shoot_hold[static_cast<std::size_t>(t)] = true;
+                    continue;
+                }
+            }
             if (second == "shoot") {
                 shoot[static_cast<std::size_t>(start)] = true;
                 // WS7a: "START END shoot" — a third token (the range end)
@@ -875,6 +909,7 @@ int main(int argc, char** argv) {
             // WS4: the machine owns the settings the options screen edits.
             scene.set_config(cfg);
             live.set_sensitivity(cfg.controls.mouse_sensitivity);
+            live.set_overrides(overrides_from(cfg));
             std::unique_ptr<Simulation> scene_sim;
             int scene_sim_level = -1;
             // WS7a: the 1992 run/player state carried across level rebuilds
@@ -1072,6 +1107,26 @@ int main(int argc, char** argv) {
                 if (args.frames != 0 && frame_idx >= args.frames)
                     quit = true;
 
+                // WS8 slice 1: fulfill the Death scene's restart (1992 Died():
+                // decrement lives; fresh player — health/weapon/ammo/keys —
+                // on the same level, carrying the run's score). No lives left
+                // -> game over -> Title (high scores land with the score
+                // scene). Placed before in_game so the scene is final.
+                if (scene.take_level_restart()) {
+                    if (scene_sim) {
+                        scene_ctx.run = scene_sim->run();
+                        scene_ctx.run.lives -= 1;
+                    }
+                    if (scene_ctx.run.lives > -1) {
+                        scene_ctx.player = w3d::game::PlayerState{};
+                        scene_sim.reset();
+                        scene_sim_level = -1;
+                        ensure_sim();
+                    } else {
+                        scene.notify_game_over();
+                    }
+                }
+
                 const bool in_game = scene.scene() == w3d::app::Scene::Game;
                 if (in_game && !was_in_game)
                     ensure_sim();
@@ -1147,6 +1202,9 @@ int main(int argc, char** argv) {
                     if (nc.controls.mouse_sensitivity !=
                         applied.controls.mouse_sensitivity)
                         live.set_sensitivity(nc.controls.mouse_sensitivity);
+                    // WS9 inc 3: bindings overrides apply on any config
+                    // change (not gated on the sensitivity diff).
+                    live.set_overrides(overrides_from(nc));
                     if (nc.gameplay.fog != applied.gameplay.fog)
                         fog_on = nc.gameplay.fog;
                     // WS5: audio settings apply live (the device setters are
@@ -1182,6 +1240,23 @@ int main(int argc, char** argv) {
                         // The Phase 3 pipeline, driven by the scene's sim.
                         const SimInput in = live.take();
                         scene_sim->tick(in);
+                        // WS8 slice 1: death -> death screen (1992 ex_died).
+                        // The sim froze the play loop; the app flips scenes.
+                        if (scene_sim->player_dead() &&
+                            scene.scene() == w3d::app::Scene::Game)
+                            scene.notify_player_died();
+                        // WS8 slice 2: level exit -> intermission (1992
+                        // ex_completed). Feed the finished level's tally to
+                        // the Score screen; the confirm's level advance reloads
+                        // via ensure_sim (scene_sim_level != scene.level()).
+                        if (scene_sim->level_completed() &&
+                            scene.scene() == w3d::app::Scene::Game) {
+                            scene.set_level_stats(scene_sim->score().kills,
+                                                  scene_sim->score().treasures,
+                                                  scene_sim->score().secrets,
+                                                  scene_sim->run().score);
+                            scene.notify_level_completed();
+                        }
                         // WS5: consume sim events and map them to audio.
                         // WS6: Rumble events also reach the gamepad.
                         if (audio_dev)

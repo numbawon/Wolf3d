@@ -72,9 +72,35 @@ struct AudioSettings {
     std::string device_id;      // "" = system default (WS5 populates)
 };
 
-// WS4: sensitivity only (bindings come with the WS9 rebind editor).
+// WS9 rebind UI: per-action key overrides layered ON TOP of the built-in
+// reference keymap (game/input.hpp). Empty string = no override (the
+// built-in primary + secondary keys stay in effect). The 11 actions are
+// the schema-v1 list in the phase plan; the written table is the EFFECTIVE
+// one (override when set, built-in primary otherwise).
+struct Bindings {
+    std::string forward, back, turn_left, turn_right,
+        strafe_left, strafe_right, fire, activate,
+        pause, screenshot, fullscreen;
+
+    bool operator==(const Bindings& o) const = default;
+};
+
+// Action names in schema order (config writer/parser + rebind list).
+inline constexpr const char* kBindingActions[11] = {
+    "forward",     "back",        "turn_left",   "turn_right",
+    "strafe_left", "strafe_right", "fire",       "activate",
+    "pause",       "screenshot",  "fullscreen"};
+// Built-in primary keys (the plan schema's defaults). The built-in
+// secondary keys (W/Z forward, A left, ...) live in game/input.hpp and
+// stay in effect unless an override replaces the primary.
+inline constexpr const char* kDefaultBindingKeys[11] = {
+    "Up", "Down", "Left", "Right", "Q", "D", "F", "Space", "Escape",
+    "F12", "F11"};
+
+// WS4: sensitivity + the WS9 binding overrides.
 struct ControlsSettings {
     double mouse_sensitivity = 1.0;  // 0.1..10.0 multiplier on relative x
+    Bindings bindings;
 };
 
 // WS4: fog live; difficulty stored-only (applies in WS7).

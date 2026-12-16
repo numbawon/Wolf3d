@@ -80,7 +80,8 @@ endif()
 add_library(w3d_appui STATIC
     src/app/scene.cpp
     src/app/menu.cpp
-    src/app/config.cpp)
+    src/app/config.cpp
+    src/app/highscores.cpp)
 target_include_directories(w3d_appui PUBLIC src)
 target_link_libraries(w3d_appui PUBLIC w3d_audio)
 if(MSVC)
@@ -173,6 +174,28 @@ if(MSVC)
   target_compile_options(w3d_tool_audio_dump PRIVATE /W4 /permissive- /utf-8)
 else()
   target_compile_options(w3d_tool_audio_dump PRIVATE -Wall -Wextra)
+endif()
+
+# Play-all-SFX aid: every 1992 soundname in order through the output device.
+add_executable(w3d_tool_sfx_all tools/w3d_sfx_all.cpp)
+target_link_libraries(w3d_tool_sfx_all PRIVATE w3d_appui w3d_data)
+target_compile_definitions(w3d_tool_sfx_all PRIVATE
+    W3D_GAME_DIR_DEFAULT="${W3D_GAME_DIR}")
+if(MSVC)
+  target_compile_options(w3d_tool_sfx_all PRIVATE /W4 /permissive- /utf-8)
+else()
+  target_compile_options(w3d_tool_sfx_all PRIVATE -Wall -Wextra)
+endif()
+
+# SFX dump + soundboard site generator (WAVs + index.html over them).
+add_executable(w3d_tool_sfx_dump tools/w3d_sfx_dump.cpp)
+target_link_libraries(w3d_tool_sfx_dump PRIVATE w3d_audio)
+target_compile_definitions(w3d_tool_sfx_dump PRIVATE
+    W3D_GAME_DIR_DEFAULT="${W3D_GAME_DIR}")
+if(MSVC)
+  target_compile_options(w3d_tool_sfx_dump PRIVATE /W4 /permissive- /utf-8)
+else()
+  target_compile_options(w3d_tool_sfx_dump PRIVATE -Wall -Wextra)
 endif()
 
 # Phase 3: renderer.

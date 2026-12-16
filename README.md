@@ -79,6 +79,15 @@ to play *Spear of Destiny* (reads the `m1/` subdirectory).
 | Pause (scene mode) / quit (harness mode) | `Esc` |
 | Cycle windowed → borderless → exclusive fullscreen | `F11` |
 
+**Rebinds** (WS9): the Options → Controls tab lists every action with its
+current key. Selecting an action and pressing a key binds it (Enter/`←`/`→`
+or a click activates; `Esc` cancels); modifier-only presses and keys that
+already bind another action are rejected, and a `RESET BINDINGS` row
+restores the built-in table. A set override replaces the built-in PRIMARY
+for that action; the built-in secondary keys (e.g. `W`/`Z` for forward) stay
+active; an empty override restores the built-in keymap. Overrides persist to
+the config file (`controls.bindings`) and apply live.
+
 **Gamepad** (standard mapping, Phase 5 — Steam Deck works out of the box
 via SDL's gamepad database):
 
