@@ -1143,6 +1143,11 @@ Rebind UI (Controls section of options, full-res modern):
 10. Polish within scope: F12 screenshot (stb_image_write), difficulty
     semantics, episode select names. (show-FPS moved to WS4 per the
     2026-11-16 kickoff decision.)
+    DONE: F12 PNG screenshot via a built-in zero-dep stored-deflate encoder
+    (src/util/png.cpp, 5e9364c) rather than stb_image_write — same
+    acceptance, no image dependency; difficulty semantics already apply via
+    the WS7a per-type HP + player-damage tables; the four episode-select
+    names are present (WS10 re-verifies them against the original).
 11. Tests + acceptance (below). Keep all 659 existing checks green.
 
 Suggested branch: phase-5-ui-hud (naming convention: no acronyms —
