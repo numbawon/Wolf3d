@@ -224,7 +224,8 @@ if(W3D_BUILD_RENDER)
       src/render/hud.cpp
       src/render/renderer.cpp
       src/render/window.cpp
-      src/util/bmp.cpp)
+      src/util/bmp.cpp
+    src/util/png.cpp)
   target_include_directories(w3d_render
       PUBLIC src
       SYSTEM PUBLIC "${W3D_SDL3_DIR}"

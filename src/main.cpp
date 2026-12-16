@@ -56,6 +56,7 @@
 #include "render/renderer.hpp"
 #include "render/window.hpp"
 #include "util/bmp.hpp"
+#include "util/png.hpp"
 #include "w3d/error.hpp"
 #include "w3d/maps.hpp"
 #include "w3d/vga.hpp"
@@ -988,6 +989,9 @@ int main(int argc, char** argv) {
             // 1992 MOVEGUN1SND tick whenever menu navigation or a setting
             // value moves (the menus were silent before).
             bool menu_music_armed = false;
+            // WS9 polish: F12 (or the rebound screenshot key) queues a PNG
+            // capture of the internal frame, saved after the next present.
+            bool want_png_shot = false;
             auto feed_menu = [&](const w3d::app::InputEvent& ie) {
                 const int s0 = scene.selection();
                 const int ot0 = scene.opt_tab();
@@ -1053,6 +1057,20 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         const char* raw = SDL_GetKeyName(ev.key.key);
+                        // F12 (or the rebound screenshot key): queue a PNG
+                        // capture; handled after the next present. App-level,
+                        // so it works in menus and in the Game scene alike.
+                        {
+                            const std::string shot =
+                                cfg.controls.bindings.screenshot.empty()
+                                    ? std::string("F12")
+                                    : cfg.controls.bindings.screenshot;
+                            if (ev.key.key == SDLK_F12 ||
+                                lower_key(raw) == lower_key(shot.c_str())) {
+                                want_png_shot = true;
+                                continue;
+                            }
+                        }
                         if (scene.scene() == w3d::app::Scene::Game) {
                             // Esc routes to the scene machine (Esc ->
                             // Pause); everything else feeds live input.
@@ -1375,6 +1393,39 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr,
                                          "w3d: menu screenshot failed\n");
                             rc = 1;
+                        }
+                    }
+                    // WS9 polish: F12 PNG capture (game frame in Game, the
+                    // presented menu elsewhere) to %APPDATA%\Wolf3DRemake.
+                    if (want_png_shot) {
+                        want_png_shot = false;
+                        std::vector<uint8_t> px;
+                        uint32_t iw = 0, ih = 0;
+                        const bool ok =
+                            scene.scene() == w3d::app::Scene::Game
+                                ? (renderer.internal_size(iw, ih),
+                                   renderer.readback(px))
+                                : renderer.readback_menu(px, iw, ih);
+                        if (ok) {
+                            const char* appdata = std::getenv("APPDATA");
+                            std::filesystem::path dir =
+                                appdata
+                                    ? std::filesystem::path(appdata) /
+                                          "Wolf3DRemake" / "screenshots"
+                                    : std::filesystem::path("screenshots");
+                            std::error_code ec;
+                            std::filesystem::create_directories(dir, ec);
+                            const auto path = dir / ("w3d_" +
+                                                     std::to_string(
+                                                         SDL_GetTicks()) +
+                                                     ".png");
+                            if (w3d::util::write_png(path, iw, ih,
+                                                     px.data()))
+                                std::printf("w3d: saved screenshot %s\n",
+                                            path.string().c_str());
+                            else
+                                std::fprintf(stderr,
+                                             "w3d: screenshot write failed\n");
                         }
                     }
                 } else {
