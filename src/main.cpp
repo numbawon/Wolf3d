@@ -75,6 +75,21 @@ using w3d::game::kRun;
 using w3d::game::kStrafeL;
 using w3d::game::kStrafeR;
 using w3d::game::LiveInput;
+
+// WS9 inc 3: map the persisted bindings overrides onto the input layer's
+// eight gameplay actions (pause/screenshot/fullscreen stay app-level).
+static w3d::game::KeyOverrides overrides_from(const w3d::app::Config& c) {
+    w3d::game::KeyOverrides o;
+    o.forward = c.controls.bindings.forward;
+    o.back = c.controls.bindings.back;
+    o.turn_left = c.controls.bindings.turn_left;
+    o.turn_right = c.controls.bindings.turn_right;
+    o.strafe_left = c.controls.bindings.strafe_left;
+    o.strafe_right = c.controls.bindings.strafe_right;
+    o.fire = c.controls.bindings.fire;
+    o.activate = c.controls.bindings.activate;
+    return o;
+}
 using w3d::game::SimInput;
 using w3d::game::Simulation;
 using w3d::render::Frame;
@@ -894,6 +909,7 @@ int main(int argc, char** argv) {
             // WS4: the machine owns the settings the options screen edits.
             scene.set_config(cfg);
             live.set_sensitivity(cfg.controls.mouse_sensitivity);
+            live.set_overrides(overrides_from(cfg));
             std::unique_ptr<Simulation> scene_sim;
             int scene_sim_level = -1;
             // WS7a: the 1992 run/player state carried across level rebuilds
@@ -1186,6 +1202,9 @@ int main(int argc, char** argv) {
                     if (nc.controls.mouse_sensitivity !=
                         applied.controls.mouse_sensitivity)
                         live.set_sensitivity(nc.controls.mouse_sensitivity);
+                    // WS9 inc 3: bindings overrides apply on any config
+                    // change (not gated on the sensitivity diff).
+                    live.set_overrides(overrides_from(nc));
                     if (nc.gameplay.fog != applied.gameplay.fog)
                         fog_on = nc.gameplay.fog;
                     // WS5: audio settings apply live (the device setters are
